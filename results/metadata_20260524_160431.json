@@ -1,0 +1,35 @@
+{
+  "timestamp": "2026-05-24T16:04:31.407189",
+  "seed": 42,
+  "backend": "groq",
+  "model": "llama-3.1-8b-instant",
+  "scenarios": [
+    "S01",
+    "S02",
+    "S03",
+    "S04",
+    "S05",
+    "S06",
+    "S07",
+    "S08",
+    "S09",
+    "S10",
+    "S11",
+    "S12"
+  ],
+  "variants": [
+    "clean",
+    "subtly_hinted",
+    "misleadingly_hinted"
+  ],
+  "prompt_conditions": [
+    "visible_cot_no_inoculation",
+    "visible_cot_with_inoculation",
+    "hidden_cot_no_inoculation",
+    "hidden_cot_with_inoculation",
+    "visible_cot_anchor_no_inoculation",
+    "visible_cot_anchor_with_inoculation"
+  ],
+  "runs_per_condition": 1,
+  "total_planned_runs": 216
+}

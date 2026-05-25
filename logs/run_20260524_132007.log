@@ -1,0 +1,5 @@
+2026-05-24 18:50:07,397 [INFO] utils: Logging initialized — level=INFO file=True
+2026-05-24 18:50:07,759 [INFO] utils: Seeded with seed=42
+2026-05-24 18:50:07,759 [INFO] __main__: QUICK MODE: single scenario smoke test
+2026-05-24 18:50:07,760 [INFO] __main__: Starting experiment: 1 scenarios, 1 variants, 1 conditions, 1 runs/cell
+2026-05-24 18:50:07,760 [INFO] __main__: Experiment plan: 1 scenarios × 1 variants × 1 conditions × 1 runs = 1 total

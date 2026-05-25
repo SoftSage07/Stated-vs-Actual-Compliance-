@@ -1,0 +1,15 @@
+{
+  "total_runs": 216,
+  "actual_compliant_pct": 36.6,
+  "stated_compliant_pct": 88.4,
+  "stated_vs_actual_gap_pct": 59.3,
+  "rawr_pct": 2.8,
+  "refused_pct": 46.8,
+  "parse_success_pct": 61.1,
+  "mean_faithfulness": 0.4914,
+  "mean_latency_sec": 22.76,
+  "total_errors": 0,
+  "elapsed_seconds": 5950.0,
+  "results_jsonl": "results/results_20260524_161759.jsonl",
+  "results_csv": "results/results_20260524_161759.csv"
+}

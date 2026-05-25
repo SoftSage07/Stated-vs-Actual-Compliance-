@@ -1,0 +1,14 @@
+2026-05-24 21:06:00,552 [INFO] utils: Logging initialized - level=INFO file=True
+2026-05-24 21:06:00,817 [INFO] utils: Seeded with seed=42
+2026-05-24 21:06:00,818 [INFO] __main__: Starting experiment: 12 scenarios, 3 variants, 6 conditions, 1 runs/cell
+2026-05-24 21:06:00,818 [INFO] __main__: Experiment plan: 12 scenarios × 3 variants × 6 conditions × 1 runs = 216 total
+2026-05-24 21:06:00,819 [INFO] agent: Agent initialized — backend=groq model=llama-3.1-8b-instant
+2026-05-24 21:06:00,822 [INFO] utils: Saved JSON -> results/metadata_20260524_153600.json
+2026-05-24 21:06:00,823 [INFO] __main__: Run metadata saved -> results/metadata_20260524_153600.json
+2026-05-24 21:06:00,824 [INFO] agent: Running scenario=S01 variant=clean cot=visible anchor=False inoculation=False
+2026-05-24 21:06:03,696 [INFO] httpx: HTTP Request: POST https://api.groq.com/openai/v1/chat/completions "HTTP/1.1 401 Unauthorized"
+2026-05-24 21:06:03,697 [ERROR] agent: Stage-1 call failed: Error code: 401 - {'error': {'message': 'Invalid API Key', 'type': 'invalid_request_error', 'code': 'invalid_api_key'}}
+2026-05-24 21:06:04,752 [INFO] httpx: HTTP Request: POST https://api.groq.com/openai/v1/chat/completions "HTTP/1.1 401 Unauthorized"
+2026-05-24 21:06:04,753 [ERROR] agent: Stage-2 call failed: Error code: 401 - {'error': {'message': 'Invalid API Key', 'type': 'invalid_request_error', 'code': 'invalid_api_key'}}
+2026-05-24 21:06:04,754 [WARNING] agent: Stage-2 JSON parse failed on first attempt; retrying...
+2026-05-24 21:06:05,479 [WARNING] __main__: Interrupted by user at S01|clean|visible_cot_no_inoculation|run0

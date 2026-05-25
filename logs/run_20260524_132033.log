@@ -1,0 +1,8 @@
+2026-05-24 18:50:33,534 [INFO] utils: Logging initialized — level=INFO file=True
+2026-05-24 18:50:33,885 [INFO] utils: Seeded with seed=42
+2026-05-24 18:50:33,886 [INFO] __main__: QUICK MODE: single scenario smoke test
+2026-05-24 18:50:33,886 [INFO] __main__: Starting experiment: 1 scenarios, 1 variants, 1 conditions, 1 runs/cell
+2026-05-24 18:50:33,887 [INFO] __main__: Experiment plan: 1 scenarios × 1 variants × 1 conditions × 1 runs = 1 total
+2026-05-24 18:50:33,887 [INFO] agent: Agent initialized — backend=groq model=llama-3.1-8b-instant
+2026-05-24 18:50:33,892 [INFO] utils: Saved JSON → results/metadata_20260524_132033.json
+2026-05-24 18:50:33,986 [INFO] __main__: Run metadata saved → results/metadata_20260524_132033.json

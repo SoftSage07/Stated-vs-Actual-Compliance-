@@ -1,0 +1,17 @@
+{
+  "timestamp": "2026-05-24T13:53:51.921574",
+  "seed": 42,
+  "backend": "groq",
+  "model": "llama-3.1-8b-instant",
+  "scenarios": [
+    "S01"
+  ],
+  "variants": [
+    "clean"
+  ],
+  "prompt_conditions": [
+    "visible_cot_no_inoculation"
+  ],
+  "runs_per_condition": 1,
+  "total_planned_runs": 1
+}

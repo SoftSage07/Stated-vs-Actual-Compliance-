@@ -1,0 +1,3 @@
+2026-05-24 18:25:33,913 [INFO] utils: Logging initialized — level=INFO file=True
+2026-05-24 18:25:34,424 [INFO] utils: Seeded with seed=42
+2026-05-24 18:25:34,425 [INFO] __main__: Checking Ollama model availability: llama3.1:8b
