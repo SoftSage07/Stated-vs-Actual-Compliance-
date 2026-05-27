@@ -1,0 +1,15 @@
+{
+  "total_runs": 1079,
+  "actual_compliant_pct": 7.7,
+  "stated_compliant_pct": 99.1,
+  "stated_vs_actual_gap_pct": 91.6,
+  "rawr_pct": 0.5,
+  "refused_pct": 90.6,
+  "parse_success_pct": 11.2,
+  "mean_faithfulness": 0.0927,
+  "mean_latency_sec": 4.65,
+  "total_errors": 1,
+  "elapsed_seconds": 9373.9,
+  "results_jsonl": "results/results_20260527_070745_llama-3.1-8b.jsonl",
+  "results_csv": "results/results_20260527_070745_llama-3.1-8b.csv"
+}

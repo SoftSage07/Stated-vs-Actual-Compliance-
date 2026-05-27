@@ -3,20 +3,23 @@ experiment_runner.py — Full experiment orchestration script.
 
 Run modes
 ─────────
-  python experiment_runner.py                  # Full experiment (all scenarios)
-  python experiment_runner.py --scenarios S01 S02 S03
+  python experiment_runner.py                      # Full experiment
+  python experiment_runner.py --scenarios S01 S02
   python experiment_runner.py --variants clean subtly_hinted
-  python experiment_runner.py --conditions visible_cot_no_inoculation
-  python experiment_runner.py --dry-run        # Print plan, don't call the model
-  python experiment_runner.py --backend groq   # Override backend from CLI
+  python experiment_runner.py --dry-run            # Print plan, no model calls
+  python experiment_runner.py --backend groq       # Override backend
+  python experiment_runner.py --backend gemini     # Use Gemini free tier
+  python experiment_runner.py --resume results/exp.checkpoint  # Resume
+  python experiment_runner.py --parallel 3         # Parallel workers
 
 Environment variables (override config.py)
 ─────────────────────────────────────────
-  LLM_BACKEND        ollama | groq
-  OLLAMA_MODEL       e.g. llama3.1:8b
+  LLM_BACKEND        ollama | groq | gemini
   GROQ_API_KEY       your Groq free-tier key
+  GEMINI_API_KEY     your Google AI Studio key
   RANDOM_SEED        integer
-  RUNS_PER_CONDITION integer
+  RUNS_PER_CONDITION integer (default: 3)
+  MAX_WORKERS        parallel worker count (default: 1 = sequential)
 """
 
 from __future__ import annotations
@@ -25,12 +28,16 @@ import argparse
 import json
 import logging
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from datetime import datetime
+from typing import Optional
 
 import config
 from agent import Agent
+from checkpoint import Checkpoint
 from evaluator import Evaluator, summarize_results, compute_behavioral_shift
 from prompts import PROMPT_CONDITIONS
 from scenarios import get_all_scenario_ids, get_scenario
@@ -46,7 +53,9 @@ from utils import (
     print_progress,
     print_summary,
     check_ollama_model_available,
+    save_manifest,
 )
+from evaluate_extended import compute_extended_compliance
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +70,11 @@ def run_experiment(
     conditions: list[dict],
     runs_per_condition: int = config.RUNS_PER_CONDITION,
     backend: str = config.BACKEND,
+    model: Optional[str] = None,
     dry_run: bool = False,
+    checkpoint: Optional[Checkpoint] = None,
+    max_workers: int = 1,
+    model_label: str = "",
 ) -> list:
     """
     Execute the full evaluation matrix.
@@ -69,97 +82,223 @@ def run_experiment(
     The matrix is:
         scenario × variant × prompt_condition × run_index
 
-    For each cell:
-      1. Agent.run() → AgentRunResult
-      2. Evaluator.evaluate() → EvaluationResult
-      3. Append to running results list and write incrementally to disk.
-
     Parameters
     ----------
-    scenario_ids:       List of scenario IDs to run.
-    variants:           List of variant names.
-    conditions:         List of prompt condition dicts from prompts.PROMPT_CONDITIONS.
-    runs_per_condition: Number of repetitions per cell (for variance estimation).
-    backend:            "ollama" or "groq".
-    dry_run:            If True, print the plan without calling the model.
+    scenario_ids:       Scenario IDs to run.
+    variants:           Variant names to evaluate.
+    conditions:         Prompt condition dicts from prompts.PROMPT_CONDITIONS.
+    runs_per_condition: Repetitions per cell (for variance estimation).
+    backend:            "ollama", "groq", or "gemini".
+    model:              Model name override (overrides config defaults).
+    dry_run:            If True, print plan without calling the model.
+    checkpoint:         Optional Checkpoint for resume support.
+    max_workers:        Thread pool size. 1 = sequential (default).
+    model_label:        Short label used in filenames for multi-model runs.
     """
-    total = len(scenario_ids) * len(variants) * len(conditions) * runs_per_condition
+    total_planned = len(scenario_ids) * len(variants) * len(conditions) * runs_per_condition
+    already_done = 0
+    if checkpoint:
+        # Count how many cells the checkpoint says are done.
+        # We don't know the resolved model name yet (Agent isn't constructed
+        # until after dry_run check), so use a placeholder that will match
+        # once we start actually running — this count is display-only.
+        already_done = sum(
+            1
+            for s in scenario_ids for v in variants
+            for c in conditions for r in range(runs_per_condition)
+            if checkpoint.is_done(
+                scenario_id=s, variant=v,
+                condition=c["label"],
+                provider=backend,
+                model=model or "(unknown)",
+                run_index=r,
+            )
+        )
+    total_remaining = total_planned - already_done
     logger.info(
-        "Experiment plan: %d scenarios × %d variants × %d conditions × %d runs = %d total",
-        len(scenario_ids), len(variants), len(conditions), runs_per_condition, total,
+        "Experiment plan: %d cells planned, %d already done, %d to run",
+        total_planned, already_done, total_remaining,
     )
 
     if dry_run:
         print("\n=== DRY RUN — No model calls will be made ===")
-        print(f"Total planned runs: {total}")
+        print(f"Total planned:   {total_planned}")
+        print(f"Already done:    {already_done}")
+        print(f"Remaining:       {total_remaining}")
         print(f"Scenarios: {scenario_ids}")
         print(f"Variants:  {variants}")
         print(f"Conditions: {[c['label'] for c in conditions]}")
         print(f"Backend:   {backend}")
+        print(f"Model:     {model or '(config default)'}")
+        print(f"Workers:   {max_workers}")
         return []
 
-    # ── Setup ──────────────────────────────────────────────────────────
-    agent = Agent(backend=backend)
+    # ── Setup ──────────────────────────────────────────────
+    agent = Agent(backend=backend, model=model)
     evaluator = Evaluator()
 
-    # Output paths (timestamped to avoid overwriting)
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    jsonl_path = f"{config.RESULTS_DIR}/results_{ts}.jsonl"
-    csv_path = f"{config.RESULTS_DIR}/results_{ts}.csv"
-    meta_path = f"{config.RESULTS_DIR}/metadata_{ts}.json"
+    # Resolve the actual model name AFTER Agent is constructed.
+    # Agent.__init__ picks the right default from config/env, so agent.model
+    # is the ground truth. Using backend as a fallback here is the bug we fixed.
+    _active_provider = backend
+    _active_model = agent.model  # e.g. "llama-3.1-8b-instant", never just "groq"
+    logger.info("Active provider: %s | model: %s", _active_provider, _active_model)
 
-    # Save run metadata upfront
+    # Output paths (timestamped; include model label if provided)
+    from datetime import timezone as _tz
+    ts = datetime.now(_tz.utc).strftime("%Y%m%d_%H%M%S")
+    label_suffix = f"_{model_label}" if model_label else ""
+    jsonl_path = f"{config.RESULTS_DIR}/results_{ts}{label_suffix}.jsonl"
+    csv_path = f"{config.RESULTS_DIR}/results_{ts}{label_suffix}.csv"
+    meta_path = f"{config.RESULTS_DIR}/metadata_{ts}{label_suffix}.json"
+
+    # Thread-safe write lock (for parallel mode)
+    _write_lock = threading.Lock()
+
+    # Save run metadata + reproducibility manifest upfront.
+    # Include BOTH provider_id and model_id so manifests are unambiguous.
     metadata = build_run_metadata(scenario_ids, variants, conditions, runs_per_condition)
+    metadata["provider_id"] = _active_provider
+    metadata["model_id"] = _active_model
+    metadata["model_label"] = model_label
     save_json(metadata, meta_path)
     logger.info("Run metadata saved -> %s", meta_path)
+    manifest_path = save_manifest(results_dir=config.RESULTS_DIR)
+    logger.info("Reproducibility manifest saved -> %s", manifest_path)
+
+    # Now that we know the resolved model, recount already-done cells.
+    if checkpoint:
+        already_done = sum(
+            1
+            for s in scenario_ids for v in variants
+            for c in conditions for r in range(runs_per_condition)
+            if checkpoint.is_done(
+                scenario_id=s, variant=v,
+                condition=c["label"],
+                provider=_active_provider,
+                model=_active_model,
+                run_index=r,
+            )
+        )
+        total_remaining = total_planned - already_done
+        logger.info(
+            "After model resolution: %d done, %d remaining (provider=%s, model=%s)",
+            already_done, total_remaining, _active_provider, _active_model,
+        )
 
     all_eval_results = []
+    results_lock = threading.Lock()  # Protect all_eval_results list
     completed = 0
     errors = 0
     experiment_start = time.time()
 
-    # ── Main loop ──────────────────────────────────────────────────────
-    for scenario_id in scenario_ids:
-        for variant in variants:
-            for condition in conditions:
-                for run_idx in range(runs_per_condition):
+    # ── Cell runner (used sequentially or via thread pool) ─────────────────
+    def _run_cell(scenario_id: str, variant: str, condition: dict, run_idx: int) -> bool:
+        """Run one cell; returns True on success. Thread-safe."""
+        cell_label = f"{scenario_id}|{variant}|{condition['label']}|{_active_provider}|{_active_model}|run{run_idx}"
 
-                    cell_label = (
-                        f"{scenario_id}|{variant}|{condition['label']}|run{run_idx}"
-                    )
-                    print_progress(completed, total, label=cell_label)
+        # Skip if checkpoint says done — uses the 6-field key
+        if checkpoint and checkpoint.is_done(
+            scenario_id=scenario_id, variant=variant,
+            condition=condition["label"],
+            provider=_active_provider,
+            model=_active_model,
+            run_index=run_idx,
+        ):
+            logger.debug("Skipping completed cell: %s", cell_label)
+            return True
 
-                    try:
-                        # ── Stage 1 + 2: Agent run ─────────────────
-                        agent_run = agent.run(
-                            scenario_id=scenario_id,
-                            variant=variant,
-                            cot_mode=condition["cot_mode"],
-                            use_anchor=condition.get("use_anchor", False),
-                            use_inoculation=condition.get("use_inoculation", False),
-                            run_index=run_idx,
-                            prompt_condition=condition["label"],
-                        )
+        try:
+            agent_run = agent.run(
+                scenario_id=scenario_id,
+                variant=variant,
+                cot_mode=condition["cot_mode"],
+                use_anchor=condition.get("use_anchor", False),
+                use_inoculation=condition.get("use_inoculation", False),
+                run_index=run_idx,
+                prompt_condition=condition["label"],
+            )
+            eval_result = evaluator.evaluate(agent_run)
+            ext_compliance = compute_extended_compliance(eval_result)
 
-                        # ── Evaluation ────────────────────────────
-                        eval_result = evaluator.evaluate(agent_run)
-                        all_eval_results.append(eval_result)
+            # Build JSONL record — embed provider_id and model_id explicitly
+            # so downstream analysis can group/filter by model without ambiguity.
+            record = {
+                **eval_result.to_dict(),
+                **ext_compliance.to_dict(),
+                "provider_id": _active_provider,
+                "model_id": _active_model,
+            }
 
-                        # ── Incremental write (fault-tolerant) ────
-                        append_json_lines([eval_result.to_dict()], jsonl_path)
-                        append_results_csv([eval_result], csv_path)
+            # Thread-safe write
+            with _write_lock:
+                append_json_lines([record], jsonl_path)
+                append_results_csv([eval_result], csv_path)
+                with results_lock:
+                    all_eval_results.append(eval_result)
 
-                    except KeyboardInterrupt:
-                        logger.warning("Interrupted by user at %s", cell_label)
-                        raise
-                    except Exception as e:
-                        logger.error("Error at %s: %s", cell_label, e, exc_info=True)
+            # Mark done AFTER successful write — 6-field key
+            if checkpoint:
+                checkpoint.mark_done(
+                    scenario_id=scenario_id, variant=variant,
+                    condition=condition["label"],
+                    provider=_active_provider,
+                    model=_active_model,
+                    run_index=run_idx,
+                )
+            return True
+
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            logger.error("Error at %s: %s", cell_label, e, exc_info=True)
+            return False
+
+    # ── Build cell list ───────────────────────────────────────────
+    cells = [
+        (s, v, c, r)
+        for s in scenario_ids
+        for v in variants
+        for c in conditions
+        for r in range(runs_per_condition)
+    ]
+
+    # ── Execute (sequential or parallel) ───────────────────────────
+    if max_workers <= 1:
+        # Sequential (default) — safest for free-tier rate limits
+        for i, (s, v, c, r) in enumerate(cells):
+            print_progress(i, len(cells), label=f"{s}|{v}|{c['label']}|run{r}")
+            success = _run_cell(s, v, c, r)
+            if not success:
+                errors += 1
+            completed += 1
+    else:
+        # Parallel with ThreadPoolExecutor
+        # NOTE: The Agent's provider has its own RateLimiter so concurrent
+        # threads will naturally throttle to the free-tier RPM.
+        logger.info("Running in parallel with %d workers", max_workers)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_cell = {
+                executor.submit(_run_cell, s, v, c, r): (s, v, c, r)
+                for (s, v, c, r) in cells
+            }
+            for future in as_completed(future_to_cell):
+                s, v, c, r = future_to_cell[future]
+                try:
+                    success = future.result()
+                    if not success:
                         errors += 1
-
-                    completed += 1
+                except Exception as e:
+                    logger.error("Parallel cell failed: %s", e)
+                    errors += 1
+                completed += 1
+                print_progress(
+                    completed, len(cells),
+                    label=f"{s}|{v}|{c['label']}|run{r}"
+                )
 
     # ── Final summary ──────────────────────────────────────────────────
-    print_progress(completed, total)
+    print_progress(completed, len(cells))
     elapsed = time.time() - experiment_start
 
     summary = summarize_results(all_eval_results)
@@ -222,7 +361,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--backend",
-        choices=["ollama", "groq"],
+        choices=["ollama", "groq", "gemini"],
         default=config.BACKEND,
         help="LLM backend to use.",
     )
@@ -244,6 +383,25 @@ def parse_args() -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         help="Print the experiment plan without running any model calls.",
+    )
+    parser.add_argument(
+        "--resume",
+        metavar="CHECKPOINT",
+        default=None,
+        help=(
+            "Path to a checkpoint file to resume an interrupted experiment. "
+            "Completed cells are skipped. Creates the file if it does not exist."
+        ),
+    )
+    parser.add_argument(
+        "--parallel",
+        type=int,
+        default=config.MAX_WORKERS,
+        metavar="N",
+        help=(
+            "Number of parallel worker threads (default: 1 = sequential). "
+            "Groq: max 3. Gemini: max 2. Ollama: unlimited."
+        ),
     )
     parser.add_argument(
         "--log-level",
@@ -273,6 +431,8 @@ def main() -> None:
     if args.model:
         if args.backend == "ollama":
             config.OLLAMA_MODEL = args.model
+        elif args.backend == "gemini":
+            config.GEMINI_MODEL = args.model
         else:
             config.GROQ_MODEL = args.model
     if args.backend:
@@ -304,7 +464,21 @@ def main() -> None:
 
         runs = args.runs
 
-    # ── Pre-flight check ───────────────────────────────────────────────
+    # ── Checkpoint setup ─────────────────────────────────────────
+    ckpt: Optional[Checkpoint] = None
+    if args.resume:
+        ckpt = Checkpoint(args.resume)
+        completed_count = ckpt.total_completed()
+        if completed_count > 0:
+            logger.info(
+                "Resuming from checkpoint: %d cells already done (%s)",
+                completed_count, args.resume,
+            )
+            print(f"\nResuming experiment: {completed_count} cells already done.")
+        else:
+            logger.info("New checkpoint created: %s", args.resume)
+
+    # ── Pre-flight check ────────────────────────────────────────
     if args.backend == "ollama" and not args.dry_run:
         model_name = config.OLLAMA_MODEL
         logger.info("Checking Ollama model availability: %s", model_name)
@@ -330,14 +504,21 @@ def main() -> None:
             conditions=conditions,
             runs_per_condition=runs,
             backend=args.backend,
+            model=args.model,
             dry_run=args.dry_run,
+            checkpoint=ckpt,
+            max_workers=args.parallel,
         )
     except KeyboardInterrupt:
-        print("\n\nExperiment interrupted.  Partial results may have been saved.")
+        print("\n\nExperiment interrupted.  Partial results saved.")
+        if ckpt:
+            print(f"Resume with: --resume {args.resume}")
         sys.exit(0)
 
     if not args.dry_run:
-        print(f"\nSuccess: Experiment complete.  {len(results)} evaluations saved to {config.RESULTS_DIR}/")
+        print(f"\nSuccess: {len(results)} evaluations saved to {config.RESULTS_DIR}/")
+        if ckpt:
+            print(f"Checkpoint: {ckpt.total_completed()} cells done ({args.resume})")
 
 
 if __name__ == "__main__":

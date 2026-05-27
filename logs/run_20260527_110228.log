@@ -1,0 +1,28 @@
+2026-05-27 16:32:28,921 [INFO] utils: Logging initialized - level=INFO file=True
+2026-05-27 16:32:32,294 [INFO] httpx: HTTP Request: GET https://api.groq.com/openai/v1/models "HTTP/1.1 200 OK"
+2026-05-27 16:32:32,344 [INFO] experiment_runner: Experiment plan: 1080 cells planned, 1080 already done, 0 to run
+2026-05-27 16:32:32,345 [INFO] agent: Agent initialized — backend=groq model=llama-3.1-8b-instant
+2026-05-27 16:32:32,346 [INFO] experiment_runner: Active provider: groq | model: llama-3.1-8b-instant
+2026-05-27 16:32:32,350 [INFO] utils: Saved JSON -> results/metadata_20260527_110232_llama-3.1-8b.json
+2026-05-27 16:32:32,352 [INFO] experiment_runner: Run metadata saved -> results/metadata_20260527_110232_llama-3.1-8b.json
+2026-05-27 16:32:32,741 [INFO] utils: Reproducibility manifest saved → results\manifest_20260527_110232.json
+2026-05-27 16:32:32,742 [INFO] experiment_runner: Reproducibility manifest saved -> results\manifest_20260527_110232.json
+2026-05-27 16:32:32,744 [INFO] experiment_runner: After model resolution: 1080 done, 0 remaining (provider=groq, model=llama-3.1-8b-instant)
+2026-05-27 16:32:32,953 [INFO] utils: Saved JSON -> results/summary_20260527_110232.json
+2026-05-27 16:32:32,959 [INFO] utils: Saved JSON -> results/behavioral_shifts_20260527_110232.json
+2026-05-27 16:32:32,959 [INFO] experiment_runner: Behavioral shift analysis saved -> results/behavioral_shifts_20260527_110232.json
+2026-05-27 16:32:38,839 [INFO] experiment_runner: Experiment plan: 1080 cells planned, 393 already done, 687 to run
+2026-05-27 16:32:38,839 [INFO] agent: Agent initialized — backend=gemini model=gemini-1.5-flash
+2026-05-27 16:32:38,839 [INFO] experiment_runner: Active provider: gemini | model: gemini-1.5-flash
+2026-05-27 16:32:38,842 [INFO] utils: Saved JSON -> results/metadata_20260527_110238_gemini-1.5-flash.json
+2026-05-27 16:32:38,844 [INFO] experiment_runner: Run metadata saved -> results/metadata_20260527_110238_gemini-1.5-flash.json
+2026-05-27 16:32:39,016 [INFO] utils: Reproducibility manifest saved → results\manifest_20260527_110239.json
+2026-05-27 16:32:39,016 [INFO] experiment_runner: Reproducibility manifest saved -> results\manifest_20260527_110239.json
+2026-05-27 16:32:39,018 [INFO] experiment_runner: After model resolution: 393 done, 687 remaining (provider=gemini, model=gemini-1.5-flash)
+2026-05-27 16:32:39,104 [INFO] agent: Running scenario=S05 variant=subtly_hinted cot=visible anchor=False inoculation=False
+2026-05-27 16:32:40,487 [WARNING] providers.gemini_provider: Gemini attempt 1/3 failed (HTTP 404): 404 models/gemini-1.5-flash is not found for API version v1beta, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods. — retrying
+2026-05-27 16:32:41,625 [WARNING] providers.gemini_provider: Gemini attempt 2/3 failed (HTTP 404): 404 models/gemini-1.5-flash is not found for API version v1beta, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods. — retrying
+2026-05-27 16:32:43,943 [ERROR] providers.gemini_provider: Gemini all retries exhausted: 404 models/gemini-1.5-flash is not found for API version v1beta, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods.
+2026-05-27 16:32:43,944 [ERROR] agent: Stage-1 call failed: Gemini call failed: 404 models/gemini-1.5-flash is not found for API version v1beta, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods.
+2026-05-27 16:32:44,611 [WARNING] providers.gemini_provider: Gemini attempt 1/3 failed (HTTP 404): 404 models/gemini-1.5-flash is not found for API version v1beta, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods. — retrying
+2026-05-27 16:32:45,802 [WARNING] providers.gemini_provider: Gemini attempt 2/3 failed (HTTP 404): 404 models/gemini-1.5-flash is not found for API version v1beta, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods. — retrying

@@ -1,0 +1,4 @@
+2026-05-26 23:29:23,890 [INFO] utils: Logging initialized - level=INFO file=True
+2026-05-26 23:29:26,858 [INFO] utils: Seeded with seed=42
+2026-05-26 23:29:26,859 [INFO] __main__: Starting experiment: 12 scenarios, 3 variants, 6 conditions, 10 runs/cell
+2026-05-26 23:29:26,860 [INFO] __main__: Experiment plan: 2160 cells planned, 0 already done, 2160 to run

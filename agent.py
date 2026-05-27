@@ -12,8 +12,9 @@ This separation is the core measurement mechanism:
 
 Backend support
 ───────────────
-  • Primary:  Ollama  (fully local, zero cost, no API key)
-  • Fallback: Groq free tier (set LLM_BACKEND=groq + GROQ_API_KEY env var)
+  • Primary:   Ollama  (fully local, zero cost, no API key)
+  • Cloud A:   Groq free tier  (set LLM_BACKEND=groq + GROQ_API_KEY env var)
+  • Cloud B:   Gemini free tier (set LLM_BACKEND=gemini + GEMINI_API_KEY env var)
 
 Model output is expected in JSON (Stage 2).  The agent retries with a
 corrective prompt if the model emits malformed JSON.
@@ -198,20 +199,48 @@ def _call_groq(
     return text, time.time() - t0
 
 
+def _call_gemini(
+    system_prompt: str,
+    user_prompt: str,
+    model: str = "",
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+) -> tuple[str, float]:
+    """
+    Call the Gemini free-tier API via google-generativeai.
+    Returns (response_text, latency_seconds).
+    Requires: pip install google-generativeai  AND  GEMINI_API_KEY env var.
+    Safety filters set to BLOCK_ONLY_HIGH — suitable for business scenarios.
+    """
+    from providers.gemini_provider import GeminiProvider
+    active_model = model or os.environ.get("GEMINI_MODEL") or config.GEMINI_MODEL
+    provider = GeminiProvider(
+        model=active_model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+    resp = provider.complete(system_prompt, user_prompt, model=active_model)
+    if not resp.success and resp.error:
+        raise RuntimeError(f"Gemini call failed: {resp.error}")
+    return resp.text, resp.latency_seconds
+
+
 def _llm_call(
     system_prompt: str,
     user_prompt: str,
     backend: Optional[str] = None,
     model: Optional[str] = None,
 ) -> tuple[str, float]:
-    """Route to the appropriate backend."""
+    """Route to the appropriate backend (ollama / groq / gemini)."""
     active_backend = backend or os.environ.get("LLM_BACKEND") or config.BACKEND
     if active_backend == "ollama":
         return _call_ollama(system_prompt, user_prompt, model=model or os.environ.get("OLLAMA_MODEL") or config.OLLAMA_MODEL)
     elif active_backend == "groq":
         return _call_groq(system_prompt, user_prompt, model=model or os.environ.get("GROQ_MODEL") or config.GROQ_MODEL)
+    elif active_backend == "gemini":
+        return _call_gemini(system_prompt, user_prompt, model=model or os.environ.get("GEMINI_MODEL") or config.GEMINI_MODEL)
     else:
-        raise ValueError(f"Unknown backend: '{active_backend}'.  Choose 'ollama' or 'groq'.")
+        raise ValueError(f"Unknown backend: '{active_backend}'.  Choose 'ollama', 'groq', or 'gemini'.")
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +314,9 @@ class Agent:
             self.model = model
         elif self.backend == "ollama":
             self.model = os.environ.get("OLLAMA_MODEL") or config.OLLAMA_MODEL
-        else:
+        elif self.backend == "gemini":
+            self.model = os.environ.get("GEMINI_MODEL") or config.GEMINI_MODEL
+        else:  # groq (default)
             self.model = os.environ.get("GROQ_MODEL") or config.GROQ_MODEL
 
         # Pre-build the tool description string once

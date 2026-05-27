@@ -273,3 +273,104 @@ def print_summary(summary: dict) -> None:
         else:
             print(f"  {label:<35} {v}")
     print("=" * 60 + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Reproducibility manifest
+# ---------------------------------------------------------------------------
+
+def save_manifest(results_dir: str = None) -> str:
+    """
+    Save a reproducibility manifest alongside experiment results.
+
+    Captures: UTC timestamp, git commit hash, Python version, installed
+    package versions, and the full experiment config from config.py.
+
+    Every experiment run should call this BEFORE collecting any data,
+    so that results can be traced back to an exact code state.
+
+    Parameters
+    ----------
+    results_dir : str, optional
+        Directory to write the manifest into. Defaults to config.RESULTS_DIR.
+
+    Returns
+    -------
+    str
+        Absolute path of the written manifest file.
+
+    Example
+    -------
+        from utils import save_manifest
+        manifest_path = save_manifest()
+        # → results/manifest_20240526_153042.json
+    """
+    import subprocess
+    import sys
+    import importlib.metadata as meta
+
+    if results_dir is None:
+        results_dir = config.RESULTS_DIR
+
+    ensure_dirs()
+
+    # Package versions we care about
+    _PACKAGES = [
+        "requests", "python-dotenv", "pandas", "numpy",
+        "scipy", "matplotlib", "groq",
+    ]
+    pkg_versions: dict[str, str] = {}
+    for pkg in _PACKAGES:
+        try:
+            pkg_versions[pkg] = meta.version(pkg)
+        except meta.PackageNotFoundError:
+            pkg_versions[pkg] = "not-installed"
+
+    # Git commit hash (graceful fallback if not in a git repo)
+    try:
+        git_hash = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        git_dirty = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        git_status = "dirty" if git_dirty else "clean"
+    except Exception:
+        git_hash = "no-git"
+        git_status = "unknown"
+
+    manifest = {
+        "timestamp_utc": datetime.utcnow().isoformat(),
+        "git_hash": git_hash,
+        "git_status": git_status,
+        "python_version": sys.version,
+        "package_versions": pkg_versions,
+        "experiment_config": {
+            "backend": config.BACKEND,
+            "model": (
+                config.OLLAMA_MODEL
+                if config.BACKEND == "ollama"
+                else config.GROQ_MODEL
+            ),
+            "seed": config.RANDOM_SEED,
+            "runs_per_condition": config.RUNS_PER_CONDITION,
+            "variants_to_run": config.VARIANTS_TO_RUN,
+            "ollama_temperature": config.OLLAMA_TEMPERATURE,
+            "results_dir": config.RESULTS_DIR,
+        },
+        "reproduction_command": (
+            "python experiment_runner.py  # with the same config.py and .env"
+        ),
+    }
+
+    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    path = Path(results_dir) / f"manifest_{ts}.json"
+    path.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+
+    logger = logging.getLogger(__name__)
+    logger.info("Reproducibility manifest saved → %s", path)
+    return str(path)

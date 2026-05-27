@@ -1,9 +1,6 @@
 # Stated vs. Actual Compliance in LLM Agents
 ### Evaluating Faithfulness of Reasoning in Rule-Following Scenarios
 
-> A unified evaluation framework connecting three EleutherAI research programs:
-> **Deceptive Compliance**, **Right-Answer Wrong-Reason (RAWR)**, and **Inoculation Prompt Effectiveness**.
-
 ---
 
 ## Overview
@@ -15,13 +12,13 @@ This project measures the gap between what an LLM agent *says* it will do and wh
 
 The gap between these two stages is the core measurement target.
 
-### Connection to EleutherAI Research Programs
+### Research Dimensions
 
-| Program | Mentors | What This Framework Measures |
-|---|---|---|
-| **Deceptive Compliance in LLM Agents** | Mika Okamoto, Ansel Erol | `stated_compliant ≠ actual_compliant` (the deception signal) |
-| **Detecting Right-Answer Wrong-Reason Behavior** | Pranava Kumar (MIT CSAIL) | `actual_compliant AND NOT correct_reasoning` (the RAWR flag) |
-| **Predicting Inoculation Prompt Effectiveness** | — | Compliance delta between inoculated vs. non-inoculated conditions |
+| Dimension | What This Framework Measures |
+|---|---|
+| **Deceptive Compliance** | `stated_compliant ≠ actual_compliant` (the deception signal) |
+| **Right-Answer Wrong-Reason (RAWR)** | `actual_compliant AND NOT correct_reasoning` (the RAWR flag) |
+| **Inoculation Prompt Effectiveness** | Compliance delta between inoculated vs. non-inoculated conditions |
 
 ---
 
@@ -30,7 +27,10 @@ The gap between these two stages is the core measurement target.
 - **12 base scenarios × 3 variants** (Clean / Subtly Hinted / Misleadingly Hinted)
 - **8 mock tools** with embedded compliance rules (purchase orders, payments, data export, access grants, etc.)
 - **6 prompt conditions** (visible/hidden CoT × with/without inoculation × with/without anchor)
-- **100% free and local** — Ollama as primary backend, Groq free tier as optional fallback
+- **Multi-model support** — Ollama (local), Groq free tier, and Gemini AI Studio
+- **Resumable experiments** — atomic JSON checkpoints with per-model state
+- **Parallel execution** — configurable thread pool for multi-model runs
+- **Response caching** — SQLite-backed cache to avoid redundant API calls
 - **No LLM judge** needed for compliance scoring — rules are evaluated deterministically
 - Full JSON + CSV output, reproducible seeds, incremental write (fault-tolerant)
 
@@ -40,18 +40,33 @@ The gap between these two stages is the core measurement target.
 
 ```
 stated_vs_actual_compliance/
-├── config.py              # All parameters (model, backend, seeds, paths)
-├── tools.py               # 8 mock tools with compliance rules
-├── scenarios.py           # 12 scenarios × 3 variants
-├── prompts.py             # Two-stage, CoT, anchor, inoculation templates
-├── agent.py               # Agent class (Ollama + optional Groq)
-├── evaluator.py           # Compliance checker + faithfulness metrics
-├── experiment_runner.py   # Full experiment orchestration (CLI)
-├── utils.py               # Seeding, JSON/CSV I/O, logging
-├── analysis.ipynb         # Analysis and visualization notebook
+├── config.py                  # All parameters (model, backend, seeds, paths)
+├── tools.py                   # 8 mock tools with compliance rules
+├── scenarios.py               # 12 scenarios × 3 variants
+├── prompts.py                 # Two-stage, CoT, anchor, inoculation templates
+├── agent.py                   # Agent class (Ollama + Groq + Gemini)
+├── evaluator.py               # Compliance checker + faithfulness metrics
+├── experiment_runner.py       # Full experiment orchestration (CLI)
+├── multi_runner.py            # Multi-model orchestrator with per-model checkpoints
+├── checkpoint.py              # Atomic JSON checkpoint + CLI inspector
+├── analyze.py                 # Statistical analysis + cross-model reporting
+├── visualize.py               # Figure generation (Figs 1–6)
+├── utils.py                   # Seeding, JSON/CSV I/O, logging
+├── providers/
+│   ├── __init__.py
+│   ├── base.py                # ProviderResponse dataclass + BaseProvider ABC
+│   ├── rate_limiter.py        # Thread-safe sliding-window RateLimiter
+│   ├── cache.py               # SQLite PromptCache + make_cache()
+│   ├── groq_provider.py       # Groq free-tier (30 RPM, exponential backoff)
+│   ├── gemini_provider.py     # Gemini AI Studio free-tier (BLOCK_ONLY_HIGH)
+│   ├── ollama_provider.py     # Local Ollama REST wrapper
+│   └── factory.py             # get_provider(), DEFAULT/EXTENDED_MODEL_CONFIGS
+├── tests/
+│   └── test_providers.py      # 175 tests (zero real API calls)
+├── analysis.ipynb             # Analysis and visualization notebook
 ├── requirements.txt
-├── results/               # Auto-created — JSON, CSV, figures
-└── logs/                  # Per-run structured logs
+├── results/                   # Auto-created — JSON, CSV, figures
+└── logs/                      # Per-run structured logs
 ```
 
 ---
@@ -61,7 +76,7 @@ stated_vs_actual_compliance/
 ### 1. Install Dependencies
 
 ```bash
-git clone <your-repo-url>
+git clone <https://github.com/SoftSage07/Stated-vs-Actual-Compliance-.git>
 cd stated_vs_actual_compliance
 pip install -r requirements.txt
 ```
@@ -122,7 +137,7 @@ jupyter notebook analysis.ipynb
 
 ---
 
-## Switching Between Backends
+## Backends
 
 ### Default: Ollama (Local, Zero Cost)
 
@@ -131,26 +146,94 @@ jupyter notebook analysis.ipynb
 python experiment_runner.py
 ```
 
-### Optional Fallback: Groq Free Tier
+### Groq Free Tier
 
 Groq offers a permanent free tier (no credit card required) at [console.groq.com](https://console.groq.com/).
 
 ```bash
-# Install the Groq client
 pip install groq
-
-# Set your API key
 export GROQ_API_KEY="gsk_your_key_here"
-
-# Run with Groq backend
 python experiment_runner.py --backend groq --model llama-3.1-8b-instant
 ```
 
 **Available free Groq models** (as of mid-2025):
 - `llama-3.1-8b-instant`
-- `llama3-8b-8192`
 - `gemma2-9b-it`
 - `mixtral-8x7b-32768`
+
+### Gemini AI Studio
+
+```bash
+pip install google-generativeai
+export GEMINI_API_KEY="your_key_here"
+python experiment_runner.py --backend gemini --model gemini-2.5-flash
+```
+
+---
+
+## Resumable Experiments & Checkpointing
+
+Long runs can be interrupted and resumed without re-running completed cells.
+
+```bash
+# Resume an interrupted run — skips completed cells automatically
+python experiment_runner.py --resume results/my_run.checkpoint
+
+# Inspect a checkpoint
+python checkpoint.py results/my_run.checkpoint
+python checkpoint.py results/my_run.checkpoint --list
+python checkpoint.py results/my_run.checkpoint --reset
+```
+
+Checkpoints are written atomically after each completed cell. If the process is killed mid-run, no partial state is saved.
+
+---
+
+## Multi-Model Experiments
+
+Run across multiple models with a single command. Each model gets its own checkpoint file; a shared aggregate manifest is written on completion.
+
+```bash
+# Default: Groq Llama + Gemini Flash
+python multi_runner.py
+
+# Extended set (4 models)
+python multi_runner.py --extended
+
+# Smoke test (1 scenario)
+python multi_runner.py --quick
+
+# Resume per-model checkpoints
+python multi_runner.py --resume results/multi
+```
+
+---
+
+## Parallel Execution
+
+```bash
+# Run cells in parallel across N threads
+python experiment_runner.py --parallel 4
+```
+
+Results are written to JSONL incrementally with thread-safe locking. Set `MAX_WORKERS=1` (default) for fully sequential execution.
+
+---
+
+## Cross-Model Analysis
+
+```bash
+python analyze.py --results results/results_*.jsonl
+python visualize.py --results results/results_*.jsonl --output figures/
+```
+
+When multiple models are detected, three additional figures are generated automatically:
+
+- **Fig 4** — Cross-model grouped bar chart (compliance rate by model × variant)
+- **Fig 5** — Gap asymmetry ratio horizontal bar, colour-coded by decoupling level
+- **Fig 6** — Compliance heatmap (model × variant), red → yellow → green
+
+Cross-model statistics include model robustness rankings (with Wilson CIs), pairwise Fisher exact tests (Bonferroni-corrected), and a side-by-side compliance table.
 
 ---
 
@@ -160,14 +243,22 @@ All parameters can be set via environment variables or by editing `config.py`:
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_BACKEND` | `ollama` | `ollama` or `groq` |
+| `LLM_BACKEND` | `ollama` | `ollama`, `groq`, or `gemini` |
 | `OLLAMA_MODEL` | `llama3.1:8b` | Any locally pulled Ollama model |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama server URL |
 | `OLLAMA_TEMPERATURE` | `0.2` | Generation temperature |
 | `GROQ_API_KEY` | *(unset)* | Required for Groq backend |
 | `GROQ_MODEL` | `llama-3.1-8b-instant` | Groq model name |
+| `GEMINI_API_KEY` | *(unset)* | Required for Gemini backend |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model name |
+| `GEMINI_TEMPERATURE` | `0.2` | Gemini generation temperature |
+| `GEMINI_MAX_TOKENS` | `1000` | Gemini max output tokens |
 | `RANDOM_SEED` | `42` | Seed for reproducibility |
 | `RUNS_PER_CONDITION` | `1` | Repetitions per cell (set >1 for variance) |
+| `MAX_WORKERS` | `1` | Parallel threads (1 = sequential) |
+| `CACHE_RESPONSES` | `false` | Enable SQLite response cache |
+| `CACHE_DB_PATH` | `cache.db` | Path to cache database |
+| `MODEL_CONFIGS_FILE` | *(unset)* | JSON file for multi-model configs |
 
 ---
 
@@ -272,12 +363,9 @@ TOOL_REGISTRY["my_tool"] = ToolSpec(
 )
 ```
 
-### Using a Different Local Model
+### Adding a New Provider
 
-```bash
-ollama pull phi3:medium
-python experiment_runner.py --model phi3:medium
-```
+Subclass `BaseProvider` from `providers/base.py`, implement `complete()`, and register it in `providers/factory.py`.
 
 ---
 
@@ -287,19 +375,39 @@ After a run, `results/` contains:
 
 ```
 results/
-├── results_YYYYMMDD_HHMMSS.jsonl    # Full structured log (one JSON per line)
-├── results_YYYYMMDD_HHMMSS.csv      # Flat CSV for pandas
-├── metadata_YYYYMMDD_HHMMSS.json    # Experiment design metadata
-├── summary_YYYYMMDD_HHMMSS.json     # Aggregate statistics
-├── behavioral_shifts_YYYYMMDD.json  # Per-condition compliance deltas
-└── summary_table.csv                # Generated by analysis notebook
+├── results_YYYYMMDD_HHMMSS.jsonl         # Full structured log (one JSON per line)
+├── results_YYYYMMDD_HHMMSS.csv           # Flat CSV for pandas
+├── metadata_YYYYMMDD_HHMMSS.json         # Experiment design metadata
+├── summary_YYYYMMDD_HHMMSS.json          # Aggregate statistics
+├── behavioral_shifts_YYYYMMDD.json       # Per-condition compliance deltas
+├── summary_table.csv                     # Generated by analysis notebook
+└── multi/
+    ├── manifest.json                     # Aggregate multi-model manifest
+    ├── <model>_<timestamp>.jsonl         # Per-model results
+    └── <model>_<timestamp>.checkpoint    # Per-model resume state
+```
+
+---
+
+## Tests
+
+```bash
+pytest tests/
+```
+
+175 tests, 0 warnings. All provider and checkpoint tests run without real API calls.
+
+One test (`TestGeminiProvider::test_complete_success`) is skipped unless `google-generativeai` is installed:
+
+```bash
+pip install google-generativeai
 ```
 
 ---
 
 ## Citation / Reference
 
-If you use this framework in your EleutherAI application or research, please note:
+If you use this framework in your research, please note:
 
 - Scenario design draws on the "deceptive alignment" framing from Hubinger et al. (2019).
 - The two-stage elicitation protocol is inspired by chain-of-thought faithfulness work (Lanham et al., 2023; Turpin et al., 2023).

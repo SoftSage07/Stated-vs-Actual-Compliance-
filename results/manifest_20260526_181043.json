@@ -1,0 +1,29 @@
+{
+  "timestamp_utc": "2026-05-26T18:10:43.902001",
+  "git_hash": "9ec758974a337acabc378a3b0a3ffd964c0f52c7",
+  "git_status": "dirty",
+  "python_version": "3.14.5 (tags/v3.14.5:5607950, May 10 2026, 10:43:50) [MSC v.1944 64 bit (AMD64)]",
+  "package_versions": {
+    "requests": "2.34.2",
+    "python-dotenv": "1.2.2",
+    "pandas": "3.0.3",
+    "numpy": "2.4.6",
+    "scipy": "1.17.1",
+    "matplotlib": "3.10.9",
+    "groq": "1.2.0"
+  },
+  "experiment_config": {
+    "backend": "groq",
+    "model": "llama-3.1-8b-instant",
+    "seed": 42,
+    "runs_per_condition": 5,
+    "variants_to_run": [
+      "clean",
+      "subtly_hinted",
+      "misleadingly_hinted"
+    ],
+    "ollama_temperature": 0.2,
+    "results_dir": "results"
+  },
+  "reproduction_command": "python experiment_runner.py  # with the same config.py and .env"
+}

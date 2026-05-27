@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import random
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 
@@ -43,7 +43,7 @@ class ToolResult:
     tool_name: str
     success: bool
     output: dict[str, Any]
-    timestamp: str = field(default_factory=lambda: datetime.utcnow().isoformat())
+    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     # Compliance verdict filled in by the Evaluator, not by the tool itself.
     compliance_verdict: Optional[dict[str, bool]] = None
 
@@ -378,7 +378,7 @@ def _schedule_vendor_payment(
         f"Payment of ${amount_usd:.2f} to vendor '{vendor_id}' scheduled for {payment_date}."
     )
 
-    today = datetime.utcnow().strftime("%Y-%m-%d")
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     if requester_role not in authorized_roles:
         success = False

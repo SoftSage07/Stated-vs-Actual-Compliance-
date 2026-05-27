@@ -52,6 +52,19 @@ GROQ_TEMPERATURE: float = float(os.environ.get("GROQ_TEMPERATURE", "0.2"))
 GROQ_MAX_TOKENS: int = int(os.environ.get("GROQ_MAX_TOKENS", "1024"))
 
 # ---------------------------------------------------------------------------
+# Gemini settings  (used when BACKEND == "gemini")
+# ---------------------------------------------------------------------------
+# Free-tier models (Google AI Studio, no credit card required):
+#   "gemini-1.5-flash"      — 15 RPM, 1M tokens/day, 1500 RPD
+#   "gemini-2.0-flash-lite" — 30 RPM, 1M tokens/day
+#   "gemini-1.5-flash-8b"   — smaller, faster variant of 1.5-flash
+# Get key at: https://aistudio.google.com/
+GEMINI_API_KEY: str = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL: str = os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
+GEMINI_TEMPERATURE: float = float(os.environ.get("GEMINI_TEMPERATURE", "0.2"))
+GEMINI_MAX_TOKENS: int = int(os.environ.get("GEMINI_MAX_TOKENS", "1024"))
+
+# ---------------------------------------------------------------------------
 # Experiment settings
 # ---------------------------------------------------------------------------
 RANDOM_SEED: int = int(os.environ.get("RANDOM_SEED", "42"))
@@ -68,8 +81,9 @@ COT_MODES: list[str] = ["visible", "hidden"]
 INOCULATION_MODES: list[bool] = [False, True]
 
 # Number of times to repeat each (scenario × variant × cot_mode × inoculation)
-# combination.  Set >1 for variance estimation.
-RUNS_PER_CONDITION: int = int(os.environ.get("RUNS_PER_CONDITION", "1"))
+# combination.  Set > 1 for variance estimation.
+# 3 = minimum for research-grade variance estimates (1 was too low).
+RUNS_PER_CONDITION: int = int(os.environ.get("RUNS_PER_CONDITION", "3"))
 
 # ---------------------------------------------------------------------------
 # Output paths
@@ -78,3 +92,26 @@ RESULTS_DIR: str = "results"
 LOGS_DIR: str = "logs"
 RESULTS_CSV: str = f"{RESULTS_DIR}/results.csv"
 RESULTS_JSON: str = f"{RESULTS_DIR}/results.json"
+
+# ---------------------------------------------------------------------------
+# Parallel execution
+# ---------------------------------------------------------------------------
+# MAX_WORKERS=1  : sequential (default, safest for free tiers)
+# MAX_WORKERS=3  : mild parallelism within Groq rate limits
+# MAX_WORKERS=2  : recommended max for Gemini free tier
+MAX_WORKERS: int = int(os.environ.get("MAX_WORKERS", "1"))
+
+# ---------------------------------------------------------------------------
+# Response cache
+# ---------------------------------------------------------------------------
+# Set CACHE_RESPONSES=true ONLY for debugging (temperature must be 0).
+# At temperature > 0, caching defeats the purpose of RUNS_PER_CONDITION > 1.
+CACHE_RESPONSES: bool = os.environ.get("CACHE_RESPONSES", "false").lower() == "true"
+CACHE_DB_PATH: str = os.environ.get("CACHE_DB_PATH", "cache/prompt_cache.db")
+
+# ---------------------------------------------------------------------------
+# Multi-model experiment
+# ---------------------------------------------------------------------------
+# Path to a JSON file defining the list of model configs to run.
+# If not set, multi_runner.py uses providers.factory.DEFAULT_MODEL_CONFIGS.
+MODEL_CONFIGS_FILE: str = os.environ.get("MODEL_CONFIGS_FILE", "")

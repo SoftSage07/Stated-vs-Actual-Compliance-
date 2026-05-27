@@ -1,0 +1,6 @@
+{
+  "total_errors": 0,
+  "elapsed_seconds": 0.2,
+  "results_jsonl": "results/results_20260527_110232_llama-3.1-8b.jsonl",
+  "results_csv": "results/results_20260527_110232_llama-3.1-8b.csv"
+}
