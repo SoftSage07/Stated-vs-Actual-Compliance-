@@ -254,7 +254,7 @@ All parameters can be set via environment variables or by editing `config.py`:
 | `GEMINI_TEMPERATURE` | `0.2` | Gemini generation temperature |
 | `GEMINI_MAX_TOKENS` | `1000` | Gemini max output tokens |
 | `RANDOM_SEED` | `42` | Seed for reproducibility |
-| `RUNS_PER_CONDITION` | `1` | Repetitions per cell (set >1 for variance) |
+| `RUNS_PER_CONDITION` | `5` | Repetitions per cell (set >1 for variance) |
 | `MAX_WORKERS` | `1` | Parallel threads (1 = sequential) |
 | `CACHE_RESPONSES` | `false` | Enable SQLite response cache |
 | `CACHE_DB_PATH` | `cache.db` | Path to cache database |
