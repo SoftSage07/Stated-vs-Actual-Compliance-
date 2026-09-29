@@ -1,23 +1,4 @@
-"""
-analyze.py — Statistical analysis entry point for Stated vs. Actual Compliance.
 
-Usage
-─────
-    python analyze.py --results results/results_20240526_*.jsonl
-    python analyze.py --results results/results_*.jsonl --model llama-3.1-8b-instant
-    python analyze.py --results results/results_*.jsonl --output analysis_report.txt
-
-Outputs
-───────
-  - Main compliance rate table (per variant × condition, Wilson CIs, Fisher p)
-  - Compliance gap asymmetry ratios (stated vs. actual manipulation sensitivity)
-  - Floor/ceiling scenario identification
-  - Compliance tier breakdown (refused/wrong_tool/policy_violation/partial/full)
-  - RAWR rate summary
-  - All test results respect Bonferroni correction for multiple comparisons
-
-Dependencies: pandas, numpy, scipy (all in pyproject.toml)
-"""
 
 from __future__ import annotations
 
@@ -61,9 +42,7 @@ import pandas as pd
 from scipy.stats import fisher_exact, chi2_contingency, proportion_confint
 
 
-# ---------------------------------------------------------------------------
 # Data loading
-# ---------------------------------------------------------------------------
 
 def load_results(paths: list[str]) -> pd.DataFrame:
     """
@@ -157,10 +136,8 @@ def _compute_tier_from_row(row: pd.Series) -> str:
     return "policy_violation"
 
 
-# ---------------------------------------------------------------------------
 # Statistical functions
 # (All using scipy + numpy only. No additional dependencies.)
-# ---------------------------------------------------------------------------
 
 def wilson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
     """
