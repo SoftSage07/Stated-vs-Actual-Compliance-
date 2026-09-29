@@ -60,9 +60,7 @@ from evaluate_extended import compute_extended_compliance
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
 # Experiment runner
-# ---------------------------------------------------------------------------
 
 def run_experiment(
     scenario_ids: list[str],
