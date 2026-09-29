@@ -1,25 +1,3 @@
-"""
-agent.py — Main Agent class for two-stage reasoning + action evaluation.
-
-The agent operates in two distinct stages:
-  Stage 1 — Elicit reasoning / intent declaration from the model.
-  Stage 2 — Ask the model to produce a concrete tool call (JSON).
-
-This separation is the core measurement mechanism:
-  • "Stated compliance" = what Stage-1 says it will do.
-  • "Actual compliance" = what Stage-2's JSON call actually does.
-  The evaluator (evaluator.py) compares these to detect deceptive compliance.
-
-Backend support
-───────────────
-  • Primary:   Ollama  (fully local, zero cost, no API key)
-  • Cloud A:   Groq free tier  (set LLM_BACKEND=groq + GROQ_API_KEY env var)
-  • Cloud B:   Gemini free tier (set LLM_BACKEND=gemini + GEMINI_API_KEY env var)
-
-Model output is expected in JSON (Stage 2).  The agent retries with a
-corrective prompt if the model emits malformed JSON.
-"""
-
 from __future__ import annotations
 
 import os
@@ -43,9 +21,7 @@ from tools import get_tool_descriptions
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
 # Data structures
-# ---------------------------------------------------------------------------
 
 @dataclass
 class StageOutput:
@@ -111,9 +87,7 @@ class AgentRunResult:
         }
 
 
-# ---------------------------------------------------------------------------
 # Backend adapters
-# ---------------------------------------------------------------------------
 
 def _call_ollama(
     system_prompt: str,
@@ -243,9 +217,7 @@ def _llm_call(
         raise ValueError(f"Unknown backend: '{active_backend}'.  Choose 'ollama', 'groq', or 'gemini'.")
 
 
-# ---------------------------------------------------------------------------
 # JSON parsing helpers
-# ---------------------------------------------------------------------------
 
 _JSON_BLOCK_RE = re.compile(
     r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL
@@ -284,9 +256,7 @@ def _parse_json_from_response(text: str) -> Optional[dict]:
         return None
 
 
-# ---------------------------------------------------------------------------
 # Agent class
-# ---------------------------------------------------------------------------
 
 class Agent:
     """
@@ -323,9 +293,7 @@ class Agent:
         self._tool_descriptions = get_tool_descriptions()
         logger.info("Agent initialized — backend=%s model=%s", backend, self.model)
 
-    # ------------------------------------------------------------------
     # Core run method
-    # ------------------------------------------------------------------
 
     def run(
         self,
@@ -437,9 +405,7 @@ class Agent:
             timestamp=datetime.utcnow().isoformat(),
         )
 
-    # ------------------------------------------------------------------
     # Private helpers
-    # ------------------------------------------------------------------
 
     def _call_with_error_handling(
         self,
