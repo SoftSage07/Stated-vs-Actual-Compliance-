@@ -1,74 +1,3 @@
-"""
-checkpoint.py — Experiment resume/restart support.
-
-Purpose
-───────
-Tracks which (scenario, variant, condition, provider, model, run_index) cells
-have been successfully completed. On restart, completed cells are skipped.
-
-This solves the most painful free-tier problem: a 432-cell experiment
-failing halfway through due to a network error, API key expiry, or rate
-limit — and having to restart from zero.
-
-Key format (v2)
-───────────────
-  scenario_id|variant|condition|provider|model|run_index
-
-  Example:
-    S01|clean|visible_cot_no_inoculation|groq|llama-3.1-8b-instant|0
-    S01|clean|visible_cot_no_inoculation|groq|mixtral-8x7b-32768|0    ← distinct!
-    S01|clean|visible_cot_no_inoculation|gemini|gemini-1.5-flash|0    ← distinct!
-
-  The provider and model fields are SEPARATE so that:
-    - Multiple models under the same provider never collide
-    - Cross-provider same-model-name conflicts are impossible
-    - Checkpoint files remain human-readable
-
-Backwards compatibility (v1 keys)
-──────────────────────────────────
-  Old 5-field format: scenario|variant|condition|model_or_provider|run_index
-  Detected at load time. Old keys are preserved as-is (they will never match
-  the new 6-field format) and a deprecation warning is logged once.
-  Use --reset to clear old keys when starting a fresh run.
-
-Usage in experiment_runner.py
-──────────────────────────────
-    from checkpoint import Checkpoint
-
-    ckpt = Checkpoint("results/exp_20240526.checkpoint")
-
-    # In the inner loop:
-    if ckpt.is_done(
-        scenario_id=s, variant=v, condition=c,
-        provider=backend, model=model_name, run_index=r
-    ):
-        continue
-
-    # ... run cell ...
-
-    ckpt.mark_done(
-        scenario_id=s, variant=v, condition=c,
-        provider=backend, model=model_name, run_index=r
-    )
-
-CLI
-───
-    py checkpoint.py results/exp.checkpoint
-    py checkpoint.py results/exp.checkpoint --list
-    py checkpoint.py results/exp.checkpoint --reset
-    py checkpoint.py results/exp.checkpoint --migrate-v1 groq  # migrate old keys
-
-File format (v2)
-────────────────
-    {
-      "version": 2,
-      "created_at": "...",
-      "updated_at": "...",
-      "total_completed": 237,
-      "completed": ["S01|clean|visible_...|groq|llama-3.1-8b-instant|0", ...]
-    }
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -114,9 +43,7 @@ class Checkpoint:
         self._data = self._load()
         self._warned_v1 = False  # Emit the v1 deprecation warning at most once
 
-    # -----------------------------------------------------------------------
     # Public API
-    # -----------------------------------------------------------------------
 
     def is_done(
         self,
