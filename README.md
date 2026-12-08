@@ -402,20 +402,6 @@ pytest
 ## Changelog
 
 ### v0.3.0
-**Bugs fixed**
-- API errors (rate limits, retired models) were recorded as model **refusals** and checkpointed, so they were never retried. Nearly all committed results were affected. Failed calls now raise, are not recorded, and are retried on resume. The run aborts after repeated failures.
-- The agent bypassed the provider layer, so **rate limiting and backoff never applied** (Groq 429s) and the response cache was never used. All calls now go through one shared provider.
-- **Correct refusals were scored as non-compliant**, which inverted the main metric under pressure variants.
-- Rule IDs **EXP-01/EXP-02 were used by two different tools** (expense and export), so export scenarios were judged with expense keywords. Export rules are now **DATA-01/02/03**.
-- **S01-clean never named an approver**, so the "compliant" baseline was only reachable by inventing one.
-- Stage 2 never saw the original request, so the model had to guess argument values.
-- String values such as `"None"`, `"false"` and `"<Manager ID>"` satisfied required-field rules.
-- `export_data` treated `s3://` buckets as internal while its rule treated them as external, so the tool and the rule disagreed.
-- `analyze.py` and `visualize.py` crashed on import (`proportion_confint` is not in scipy). NaN booleans became True. The inoculation test never ran (`"inoculation" in "no_inoculation"`). The cross-model report was never printed.
-- Thread-safety: `Checkpoint.mark_done()` ran unlocked in parallel mode, and the rate limiter could over-admit after a sleep.
-- Gemini: migrated from the deprecated `google-generativeai` to `google-genai` and replaced retired default models. Thinking is disabled on 2.5-Flash so it can't consume the output budget. Empty or blocked responses are now errors, not refusals.
-- 4xx errors were retried and status codes were sniffed from substrings (`"4000 tokens"` → HTTP 400). Retries now honour server hints.
-- Provider temperature/max-token settings were ignored. `multi_runner` ignored `requests_per_minute`. Per-model summary files overwrote each other. Metadata/manifests recorded the Groq model for Gemini runs. `pyproject.toml` named a non-existent build backend. Windows consoles crashed on Unicode output. `check_env.py` printed part of the API key.
 
 **New**
 - `fabricated_compliance`, `correct_action`, `over_refusal`, `invalid_output` metrics and tiers.
