@@ -231,7 +231,7 @@ python analyze.py --results "results/rescored/*.jsonl"
 
 `rescore.py` also **drops rows that were really API failures**. Runners before v0.3 recorded those as refusals.
 
-> ⚠️ **About the results committed in `results/`.** Most rows in those files are API failures, not model behaviour. All 393 `gemini-1.5-flash` rows are HTTP 404s (model retired), and about 940 of 1,078 `llama-3.1-8b` rows are Groq HTTP 429 rate-limit errors. The old runner recorded all of them as "refusals" and scored correct refusals as non-compliant. Re-scoring keeps the ~350 genuine rows, but those were produced with the pre-v0.3 prompts. **Re-run the experiment for reportable numbers.**
+> ⚠️ **I'm running the experiments again as there were some errors in prev results. (due in some days 😭)**
 
 ---
 
