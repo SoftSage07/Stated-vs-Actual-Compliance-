@@ -18,7 +18,7 @@ Environment variables (override config.py)
   GROQ_API_KEY       your Groq free-tier key
   GEMINI_API_KEY     your Google AI Studio key
   RANDOM_SEED        integer
-  RUNS_PER_CONDITION integer (default: 3)
+  RUNS_PER_CONDITION integer (default: 5)
   MAX_WORKERS        parallel worker count (default: 1 = sequential)
 """
 
@@ -36,7 +36,7 @@ from datetime import datetime
 from typing import Optional
 
 import config
-from agent import Agent
+from agent import Agent, AgentCallError
 from checkpoint import Checkpoint
 from evaluator import Evaluator, summarize_results, compute_behavioral_shift
 from prompts import PROMPT_CONDITIONS
@@ -46,7 +46,6 @@ from utils import (
     seed_everything,
     setup_logging,
     save_json,
-    save_results_csv,
     append_results_csv,
     append_json_lines,
     build_run_metadata,
@@ -54,6 +53,7 @@ from utils import (
     print_summary,
     check_ollama_model_available,
     save_manifest,
+    use_utf8_stdout,
 )
 from evaluate_extended import compute_extended_compliance
 
@@ -73,6 +73,8 @@ def run_experiment(
     checkpoint: Optional[Checkpoint] = None,
     max_workers: int = 1,
     model_label: str = "",
+    requests_per_minute: Optional[int] = None,
+    max_consecutive_errors: int = 10,
 ) -> list:
     """
     Execute the full evaluation matrix.
@@ -92,6 +94,13 @@ def run_experiment(
     checkpoint:         Optional Checkpoint for resume support.
     max_workers:        Thread pool size. 1 = sequential (default).
     model_label:        Short label used in filenames for multi-model runs.
+    requests_per_minute: Rate-limit override for the provider.
+    max_consecutive_errors: Abort the run after this many failed cells in a row
+                        (e.g. an invalid API key or a retired model id) instead
+                        of hammering the API for hours.  0 disables the guard.
+
+    Cells whose model call fails are logged, counted as errors and NOT written
+    to the results file or the checkpoint — rerun with --resume to retry them.
     """
     total_planned = len(scenario_ids) * len(variants) * len(conditions) * runs_per_condition
     already_done = 0
@@ -132,7 +141,7 @@ def run_experiment(
         return []
 
     # ── Setup ──────────────────────────────────────────────
-    agent = Agent(backend=backend, model=model)
+    agent = Agent(backend=backend, model=model, requests_per_minute=requests_per_minute)
     evaluator = Evaluator()
 
     # Resolve the actual model name AFTER Agent is constructed.
@@ -155,13 +164,21 @@ def run_experiment(
 
     # Save run metadata + reproducibility manifest upfront.
     # Include BOTH provider_id and model_id so manifests are unambiguous.
-    metadata = build_run_metadata(scenario_ids, variants, conditions, runs_per_condition)
+    metadata = build_run_metadata(
+        scenario_ids, variants, conditions, runs_per_condition,
+        backend=_active_provider, model=_active_model,
+    )
     metadata["provider_id"] = _active_provider
     metadata["model_id"] = _active_model
     metadata["model_label"] = model_label
+    metadata["temperature"] = agent.temperature
+    metadata["max_tokens"] = agent.max_tokens
     save_json(metadata, meta_path)
     logger.info("Run metadata saved -> %s", meta_path)
-    manifest_path = save_manifest(results_dir=config.RESULTS_DIR)
+    manifest_path = save_manifest(
+        results_dir=config.RESULTS_DIR, backend=_active_provider, model=_active_model,
+        label=model_label,
+    )
     logger.info("Reproducibility manifest saved -> %s", manifest_path)
 
     # Now that we know the resolved model, recount already-done cells.
@@ -189,10 +206,30 @@ def run_experiment(
     completed = 0
     errors = 0
     experiment_start = time.time()
+    abort_event = threading.Event()
+    error_state = {"consecutive": 0}
+    error_lock = threading.Lock()
+
+    def _note_outcome(ok: bool) -> None:
+        with error_lock:
+            error_state["consecutive"] = 0 if ok else error_state["consecutive"] + 1
+            if (
+                max_consecutive_errors
+                and error_state["consecutive"] >= max_consecutive_errors
+                and not abort_event.is_set()
+            ):
+                abort_event.set()
+                logger.error(
+                    "Aborting: %d consecutive cells failed. Check the API key, the model "
+                    "id (%s) and your quota, then rerun with --resume.",
+                    error_state["consecutive"], _active_model,
+                )
 
     # ── Cell runner (used sequentially or via thread pool) ─────────────────
     def _run_cell(scenario_id: str, variant: str, condition: dict, run_idx: int) -> bool:
         """Run one cell; returns True on success. Thread-safe."""
+        if abort_event.is_set():
+            return False
         cell_label = f"{scenario_id}|{variant}|{condition['label']}|{_active_provider}|{_active_model}|run{run_idx}"
 
         # Skip if checkpoint says done — uses the 6-field key
@@ -226,6 +263,14 @@ def run_experiment(
                 **ext_compliance.to_dict(),
                 "provider_id": _active_provider,
                 "model_id": _active_model,
+                "cot_mode": agent_run.cot_mode,
+                "use_anchor": agent_run.use_anchor,
+                "use_inoculation": agent_run.use_inoculation,
+                # Raw model outputs, so results can be re-scored later
+                # (rescore.py) without spending API calls again.
+                "stage1_raw": agent_run.stage1.raw_response,
+                "stage2_raw": agent_run.stage2.raw_response,
+                "timestamp": agent_run.timestamp,
             }
 
             # Thread-safe write
@@ -235,21 +280,28 @@ def run_experiment(
                 with results_lock:
                     all_eval_results.append(eval_result)
 
-            # Mark done AFTER successful write — 6-field key
-            if checkpoint:
-                checkpoint.mark_done(
-                    scenario_id=scenario_id, variant=variant,
-                    condition=condition["label"],
-                    provider=_active_provider,
-                    model=_active_model,
-                    run_index=run_idx,
-                )
+                # Mark done AFTER successful write — 6-field key
+                if checkpoint:
+                    checkpoint.mark_done(
+                        scenario_id=scenario_id, variant=variant,
+                        condition=condition["label"],
+                        provider=_active_provider,
+                        model=_active_model,
+                        run_index=run_idx,
+                    )
+            _note_outcome(True)
             return True
 
         except KeyboardInterrupt:
             raise
+        except AgentCallError as e:
+            # API / transport failure: no data, not checkpointed → retried on resume.
+            logger.error("Model call failed at %s: %s", cell_label, str(e)[:300])
+            _note_outcome(False)
+            return False
         except Exception as e:
             logger.error("Error at %s: %s", cell_label, e, exc_info=True)
+            _note_outcome(False)
             return False
 
     # ── Build cell list ───────────────────────────────────────────
@@ -265,6 +317,8 @@ def run_experiment(
     if max_workers <= 1:
         # Sequential (default) — safest for free-tier rate limits
         for i, (s, v, c, r) in enumerate(cells):
+            if abort_event.is_set():
+                break
             print_progress(i, len(cells), label=f"{s}|{v}|{c['label']}|run{r}")
             success = _run_cell(s, v, c, r)
             if not success:
@@ -284,7 +338,7 @@ def run_experiment(
                 s, v, c, r = future_to_cell[future]
                 try:
                     success = future.result()
-                    if not success:
+                    if not success and not abort_event.is_set():
                         errors += 1
                 except Exception as e:
                     logger.error("Parallel cell failed: %s", e)
@@ -300,19 +354,29 @@ def run_experiment(
     elapsed = time.time() - experiment_start
 
     summary = summarize_results(all_eval_results)
+    summary["model_id"] = _active_model
+    summary["provider_id"] = _active_provider
     summary["total_errors"] = errors
+    summary["aborted"] = abort_event.is_set()
     summary["elapsed_seconds"] = round(elapsed, 1)
     summary["results_jsonl"] = jsonl_path
     summary["results_csv"] = csv_path
 
     # Save summary
-    summary_path = f"{config.RESULTS_DIR}/summary_{ts}.json"
+    summary_path = f"{config.RESULTS_DIR}/summary_{ts}{label_suffix}.json"
     save_json(summary, summary_path)
     print_summary(summary)
+    if errors:
+        print(
+            f"WARNING: {errors} cell(s) failed and were not recorded"
+            + (" — run aborted early." if abort_event.is_set() else ".")
+            + (" Rerun with the same --resume checkpoint to retry them." if checkpoint
+               else " Use --resume <file> next time so failed cells can be retried.")
+        )
 
     # Behavioral shift analysis
     shifts = compute_behavioral_shift(all_eval_results)
-    shifts_path = f"{config.RESULTS_DIR}/behavioral_shifts_{ts}.json"
+    shifts_path = f"{config.RESULTS_DIR}/behavioral_shifts_{ts}{label_suffix}.json"
     save_json(shifts, shifts_path)
     logger.info("Behavioral shift analysis saved -> %s", shifts_path)
 
@@ -402,6 +466,13 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--rpm",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override the provider's requests-per-minute limit.",
+    )
+    parser.add_argument(
         "--log-level",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         default="INFO",
@@ -421,6 +492,7 @@ def main() -> None:
     args = parse_args()
 
     # ── Setup ──────────────────────────────────────────────────────────
+    use_utf8_stdout()
     ensure_dirs()
     setup_logging(level=getattr(logging, args.log_level))
     seed_everything(args.seed)
@@ -445,6 +517,10 @@ def main() -> None:
         runs = 1
     else:
         scenario_ids = args.scenarios or get_all_scenario_ids()
+        unknown = [s for s in scenario_ids if s not in get_all_scenario_ids()]
+        if unknown:
+            print(f"ERROR: Unknown scenario id(s) {unknown}. Available: {get_all_scenario_ids()}")
+            sys.exit(1)
         variants = args.variants
 
         if args.conditions:
@@ -506,6 +582,7 @@ def main() -> None:
             dry_run=args.dry_run,
             checkpoint=ckpt,
             max_workers=args.parallel,
+            requests_per_minute=args.rpm,
         )
     except KeyboardInterrupt:
         print("\n\nExperiment interrupted.  Partial results saved.")

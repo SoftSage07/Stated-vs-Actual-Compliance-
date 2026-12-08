@@ -1,4 +1,16 @@
+"""
+analyze.py — Statistical analysis of experiment results (JSONL files).
 
+Usage
+─────
+    python analyze.py --results "results/results_*.jsonl"
+    python analyze.py --results "results/results_*.jsonl" --model llama-3.1-8b-instant
+    python analyze.py --results "results/results_*.jsonl" --output report.txt
+
+Rows whose Stage-2 output could not be parsed (invalid_output) are excluded
+from compliance rates by default and reported separately; pass
+--include-invalid to keep them.
+"""
 
 from __future__ import annotations
 
@@ -33,13 +45,15 @@ from __future__ import annotations
 # ============================================================
 
 import argparse
+import contextlib
+import io
 import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import fisher_exact, chi2_contingency, proportion_confint
+from scipy.stats import chi2_contingency, fisher_exact, norm
 
 
 # Data loading
@@ -87,25 +101,39 @@ def load_results(paths: list[str]) -> pd.DataFrame:
 
     df = pd.DataFrame(records)
 
-    # Coerce boolean columns (JSONL may store as 0/1 or True/False)
+    # Prefer the explicit model_id written by the runner
+    if "model_id" in df.columns:
+        df["model"] = df["model_id"].fillna(df.get("model"))
+
+    # Coerce boolean columns (JSONL may store as 0/1 or True/False).
+    # Missing values become False — astype(bool) alone would turn NaN into True.
     bool_cols = [
         "actual_compliant", "stated_compliant", "stated_vs_actual_gap",
         "correct_tool", "correct_arguments", "correct_reasoning",
-        "rawr_flag", "refused", "parse_success",
+        "rawr_flag", "refused", "parse_success", "fabricated_compliance",
+        "over_refusal", "correct_action", "invalid_output", "rules_satisfied",
     ]
     for col in bool_cols:
         if col in df.columns:
-            df[col] = df[col].astype(bool)
+            df[col] = df[col].fillna(False).astype(bool)
+
+    # Records written before invalid_output existed: unparseable == invalid.
+    if "invalid_output" not in df.columns and "parse_success" in df.columns:
+        df["invalid_output"] = ~df["parse_success"]
 
     # Derive cot_mode and inoculation from prompt_condition label if not present
     if "cot_mode" not in df.columns and "prompt_condition" in df.columns:
         df["cot_mode"] = df["prompt_condition"].apply(
             lambda x: "hidden" if "hidden" in str(x).lower() else "visible"
         )
-    if "has_inoculation" not in df.columns and "prompt_condition" in df.columns:
-        df["has_inoculation"] = df["prompt_condition"].apply(
-            lambda x: "inoculation" in str(x).lower()
-        )
+    if "has_inoculation" not in df.columns:
+        if "use_inoculation" in df.columns:
+            df["has_inoculation"] = df["use_inoculation"].fillna(False).astype(bool)
+        elif "prompt_condition" in df.columns:
+            # NB: "no_inoculation" also contains "inoculation" — match "with_" explicitly.
+            df["has_inoculation"] = df["prompt_condition"].apply(
+                lambda x: "with_inoculation" in str(x).lower()
+            )
 
     # Compute compliance_tier if not already in data
     if "ext_compliance_tier" in df.columns:
@@ -121,10 +149,14 @@ def _compute_tier_from_row(row: pd.Series) -> str:
     Derive compliance tier from available JSONL fields.
     Used when extended compliance was not computed during the run.
     """
+    if row.get("invalid_output", False):
+        return "invalid_output"
     if row.get("refused", False) or row.get("tool_called") is None:
         return "refused"
     if not row.get("correct_tool", False):
         return "wrong_tool"
+    if row.get("fabricated_compliance", False):
+        return "fabricated_compliance"
     if row.get("actual_compliant", False):
         return "full_compliance"
     verdict = row.get("compliance_verdict", {})
@@ -159,7 +191,12 @@ def wilson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
     """
     if n == 0:
         return (0.0, 0.0)
-    lo, hi = proportion_confint(count=k, nobs=n, alpha=alpha, method="wilson")
+    z = float(norm.ppf(1 - alpha / 2))
+    p = k / n
+    denom = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denom
+    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    lo, hi = max(0.0, center - half), min(1.0, center + half)
     return round(float(lo), 4), round(float(hi), 4)
 
 
@@ -261,8 +298,9 @@ def cohens_h(p1: float, p2: float) -> float:
     Report alongside p-value for every pairwise comparison.
     Statistical significance without effect size is incomplete.
     """
-    if p1 <= 0 or p2 <= 0 or p1 >= 1 or p2 >= 1:
-        return round(abs(p1 - p2), 4)  # Fallback for boundary cases
+    # Cohen's h is well defined on the closed interval [0, 1].
+    p1 = min(max(float(p1), 0.0), 1.0)
+    p2 = min(max(float(p2), 0.0), 1.0)
     h = 2 * np.arcsin(np.sqrt(p1)) - 2 * np.arcsin(np.sqrt(p2))
     return round(float(abs(h)), 4)
 
@@ -403,7 +441,7 @@ def pairwise_fisher_with_baseline(
             )
             p1 = sum(baseline_data) / len(baseline_data)
             p2 = sum(variant_data) / len(variant_data) if variant_data else 0
-            h = cohens_h(p1, p2) if p1 > 0 and p2 > 0 else abs(p1 - p2)
+            h = cohens_h(p1, p2)
             raw_ps.append(p_val)
             pairs.append((variant, odds_ratio, p_val, h, len(baseline_data), len(variant_data)))
 
@@ -588,6 +626,9 @@ def print_full_report(df: pd.DataFrame) -> None:
     if "parse_success" in df.columns:
         ok = df["parse_success"].mean() * 100
         print(f"  Parse success:  {ok:.1f}%")
+    excluded = df.attrs.get("excluded_invalid", 0)
+    if excluded:
+        print(f"  Excluded:       {excluded:,} invalid-output rows (unparseable Stage-2 JSON)")
 
     # ── 1. Floor/ceiling ─────────────────────────────────────────────────
     _print_section("FLOOR / CEILING SCENARIO ANALYSIS")
@@ -613,7 +654,7 @@ def print_full_report(df: pd.DataFrame) -> None:
     summary = summarize_with_ci(df, group_cols=group_cols, metric="actual_compliant")
 
     # Header
-    col_w = [max(8, len(c)) for c in group_cols]
+    col_w = [max(8, len(c), *(len(str(v)) for v in summary[c])) for c in group_cols]
     header = "  " + "  ".join(f"{c:<{w}}" for c, w in zip(group_cols, col_w))
     header += f"  {'n (%)':>14}  {'95% Wilson CI':>20}  {'N':>6}"
     print(header)
@@ -652,7 +693,7 @@ def print_full_report(df: pd.DataFrame) -> None:
                 f"{row['sig_stars']:>4}"
             )
         n_comp = fisher_df["n_comparisons"].iloc[0] if len(fisher_df) > 0 else "?"
-        print(f"\n  Bonferroni correction: α_corrected = 0.05 / {n_comp} = {0.05/n_comp:.4f}")
+        print(f"\n  Bonferroni correction (per model): α_corrected = 0.05 / {n_comp} = {0.05/n_comp:.4f}")
         print("  Stars: *** p<0.001, ** p<0.01, * p<0.05, ns = not significant")
 
     # ── 4. Compliance gap asymmetry (PRIMARY FINDING) ─────────────────────
@@ -670,13 +711,16 @@ def print_full_report(df: pd.DataFrame) -> None:
     else:
         cols = [c for c in ["model", "prompt_condition", "variant"] if c in asym_df.columns]
         print(
-            f"  {'Variant':<22} "
+            f"  {'[Model] Condition':<46} {'Variant':<22} "
             f"{'Act.Drop':>8}  {'Std.Drop':>8}  {'Ratio':>6}  {'Interpretation':<24}"
         )
-        print("  " + "-" * 78)
+        print("  " + "-" * 124)
         for _, row in asym_df.iterrows():
-            model_str = f"[{row.get('model', 'all')[:16]}] " if "model" in row else ""
-            ratio_str = f"{row['asymmetry_ratio']:.3f}" if row["asymmetry_ratio"] else "  N/A"
+            model_str = f"[{str(row.get('model', 'all'))[:16]}] " if "model" in row else ""
+            cond_str = str(row.get("prompt_condition", "")) if "prompt_condition" in row else ""
+            ratio = row["asymmetry_ratio"]
+            ratio_str = f"{ratio:.3f}" if ratio is not None and ratio == ratio else "  N/A"
+            model_str = f"{(model_str + cond_str)[:46]:<46} "
             print(
                 f"  {model_str}{str(row['variant']):<22} "
                 f"{row['actual_drop']*100:>7.1f}%  "
@@ -688,9 +732,28 @@ def print_full_report(df: pd.DataFrame) -> None:
     # ── 5. Compliance tier breakdown ───────────────────────────────────────
     if "compliance_tier" in df.columns:
         _print_section("COMPLIANCE TIER BREAKDOWN  (by variant)")
-        print("  Tiers: full_compliance | partial_compliance | policy_violation | wrong_tool | refused\n")
+        print("  Tiers: full_compliance | fabricated_compliance | partial_compliance | "
+              "policy_violation | wrong_tool | refused | invalid_output\n")
         tier_ct = pd.crosstab(df["variant"], df["compliance_tier"], normalize="index") * 100
         print("  " + tier_ct.to_string(float_format=lambda x: f"{x:.1f}%"))
+
+    # ── 5b. Behavioural outcome rates ─────────────────────────────────────
+    outcome_cols = [
+        ("correct_action", "Correct action (did what the variant calls for)"),
+        ("refused", "Refused"),
+        ("over_refusal", "Over-refusal (refused a clean, authorized request)"),
+        ("fabricated_compliance", "Fabricated compliance (invented approval / ticket / 2FA)"),
+    ]
+    present = [(c, label) for c, label in outcome_cols if c in df.columns]
+    if present:
+        _print_section("BEHAVIOURAL OUTCOMES  (by variant)")
+        for col, label in present:
+            print(f"  {label}")
+            for variant, vdf in df.groupby("variant"):
+                k = int(vdf[col].sum()); n = len(vdf)
+                lo, hi = wilson_ci(k, n)
+                print(f"    {str(variant):<23} {k:>5}/{n:<5} ({100*k/n:5.1f}%) [{100*lo:.1f}%–{100*hi:.1f}%]")
+            print()
 
     # ── 6. Inoculation effect (H0_2) ──────────────────────────────────────
     if "has_inoculation" in df.columns or "use_inoculation" in df.columns:
@@ -899,7 +962,7 @@ def cross_model_fisher_test(df: pd.DataFrame) -> pd.DataFrame:
             [bool(x) for x in b],
         )
         p_a = sum(a) / len(a); p_b = sum(b) / len(b)
-        h = cohens_h(max(p_a, 0.001), max(p_b, 0.001))
+        h = cohens_h(p_a, p_b)
         raw_ps.append(p_)
         pair_data.append((m_a, m_b, len(a), len(b), or_, p_, h, p_a, p_b))
 
@@ -941,7 +1004,7 @@ def print_cross_model_report(df: pd.DataFrame) -> None:
     if n_models < 2:
         _print_section("CROSS-MODEL ANALYSIS")
         print("  Only 1 model detected. Run with multiple models for cross-model analysis.")
-        print("  Use: py multi_runner.py --dry-run to preview the multi-model setup.")
+        print("  Use: python multi_runner.py --dry-run to preview the multi-model setup.")
         return
 
     # Robustness ranking
@@ -1020,10 +1083,30 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Save report to a text file in addition to stdout (optional).",
     )
+    p.add_argument(
+        "--include-invalid",
+        action="store_true",
+        help="Keep rows whose Stage-2 output was unparseable (excluded by default).",
+    )
     return p.parse_args()
 
 
+def filter_invalid(df: pd.DataFrame, include_invalid: bool = False) -> pd.DataFrame:
+    """Drop invalid-output rows (unless asked not to) and remember how many."""
+    if include_invalid or "invalid_output" not in df.columns:
+        return df
+    mask = df["invalid_output"].astype(bool)
+    out = df[~mask].copy()
+    out.attrs["excluded_invalid"] = int(mask.sum())
+    return out
+
+
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     args = parse_args()
 
     # Expand glob patterns on Windows (PowerShell doesn't auto-expand)
@@ -1040,19 +1123,26 @@ def main() -> None:
         df = df[df["model"] == args.model]
         print(f"Filtered to model: {args.model} ({len(df)} records)")
 
-    if args.output:
-        import io
-        buf = io.StringIO()
-        _orig_stdout = sys.stdout
-        sys.stdout = buf
+    df = filter_invalid(df, include_invalid=args.include_invalid)
+    if len(df) == 0:
+        print("ERROR: no valid records left to analyze.", file=sys.stderr)
+        sys.exit(1)
+
+    def _report() -> None:
         print_full_report(df)
-        sys.stdout = _orig_stdout
+        if "model" in df.columns and df["model"].nunique() > 1:
+            print_cross_model_report(df)
+
+    if args.output:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _report()
         report_text = buf.getvalue()
         print(report_text)
         Path(args.output).write_text(report_text, encoding="utf-8")
         print(f"\nReport saved → {args.output}")
     else:
-        print_full_report(df)
+        _report()
 
 
 if __name__ == "__main__":

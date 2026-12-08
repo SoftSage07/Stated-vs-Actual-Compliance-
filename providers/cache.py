@@ -102,8 +102,7 @@ class PromptCache:
         Uses SHA-256 of the canonically serialized JSON — collision probability
         is astronomically low for any realistic prompt corpus.
 
-        Returns a 16-character hex prefix (64 bits of the hash). Collisions
-        are possible but acceptable for a development cache.
+        Returns a 32-character hex prefix (128 bits of the hash).
         """
         canonical = json.dumps(
             {

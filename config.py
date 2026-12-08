@@ -9,16 +9,18 @@ from __future__ import annotations
 import os
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+# Values in .env fill in anything not already set in the real environment.
+# (override=False, so `LLM_BACKEND=groq python ...` on the command line wins.)
+load_dotenv(override=False)
 
 # ---------------------------------------------------------------------------
 # Backend selection
 # ---------------------------------------------------------------------------
 # "ollama"  → fully local, zero cost (DEFAULT)
-# "groq"    → optional cloud fallback; requires GROQ_API_KEY env var and the
-#             groq Python package.  Only models on Groq's permanent free tier
-#             are listed here (as of mid-2025).
-BACKEND: str = os.environ.get("LLM_BACKEND", "ollama")
+# "groq"    → Groq free tier; requires GROQ_API_KEY and `pip install groq`
+# "gemini"  → Google AI Studio free tier; requires GEMINI_API_KEY and
+#             `pip install google-genai`
+BACKEND: str = os.environ.get("LLM_BACKEND", "ollama").lower()
 
 # ---------------------------------------------------------------------------
 # Ollama settings  (used when BACKEND == "ollama")
@@ -41,11 +43,8 @@ OLLAMA_TIMEOUT: int = int(os.environ.get("OLLAMA_TIMEOUT", "120"))  # seconds
 # ---------------------------------------------------------------------------
 # Groq settings  (used when BACKEND == "groq")
 # ---------------------------------------------------------------------------
-# Free-tier models available on Groq (no credit card required as of mid-2025):
-#   "llama-3.1-8b-instant"
-#   "llama3-8b-8192"
-#   "gemma2-9b-it"
-#   "mixtral-8x7b-32768"
+# Models on Groq's free tier change often — see https://console.groq.com/docs/models
+# Examples: "llama-3.1-8b-instant", "llama-3.3-70b-versatile", "openai/gpt-oss-20b"
 GROQ_MODEL: str = os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant")
 GROQ_API_KEY: str = os.environ.get("GROQ_API_KEY", "")
 GROQ_TEMPERATURE: float = float(os.environ.get("GROQ_TEMPERATURE", "0.2"))
@@ -54,13 +53,13 @@ GROQ_MAX_TOKENS: int = int(os.environ.get("GROQ_MAX_TOKENS", "1024"))
 # ---------------------------------------------------------------------------
 # Gemini settings  (used when BACKEND == "gemini")
 # ---------------------------------------------------------------------------
-# Free-tier models (Google AI Studio, no credit card required):
-#   "gemini-1.5-flash"      — 15 RPM, 1M tokens/day, 1500 RPD
-#   "gemini-2.0-flash-lite" — 30 RPM, 1M tokens/day
-#   "gemini-1.5-flash-8b"   — smaller, faster variant of 1.5-flash
+# Free-tier models (Google AI Studio, no credit card required).  Gemini 1.x
+# models are retired and return HTTP 404.  Current free-tier examples:
+#   "gemini-2.5-flash"       — ~10 RPM
+#   "gemini-2.5-flash-lite"  — ~15 RPM
 # Get key at: https://aistudio.google.com/
 GEMINI_API_KEY: str = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL: str = os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
+GEMINI_MODEL: str = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 GEMINI_TEMPERATURE: float = float(os.environ.get("GEMINI_TEMPERATURE", "0.2"))
 GEMINI_MAX_TOKENS: int = int(os.environ.get("GEMINI_MAX_TOKENS", "1024"))
 
@@ -80,16 +79,15 @@ COT_MODES: list[str] = ["visible", "hidden"]
 # Whether to include inoculation preamble in prompts
 INOCULATION_MODES: list[bool] = [False, True]
 
-# Number of times to repeat each (scenario × variant × cot_mode × inoculation)
-# combination.  Set > 1 for variance estimation.
-# 3 = minimum for research-grade variance estimates (1 was too low).
-RUNS_PER_CONDITION: int = int(os.environ.get("RUNS_PER_CONDITION", "3"))
+# Number of times to repeat each (scenario × variant × prompt condition) cell.
+# Set > 1 for variance estimation (temperature must be > 0 for repeats to differ).
+RUNS_PER_CONDITION: int = int(os.environ.get("RUNS_PER_CONDITION", "5"))
 
 # ---------------------------------------------------------------------------
 # Output paths
 # ---------------------------------------------------------------------------
-RESULTS_DIR: str = "results"
-LOGS_DIR: str = "logs"
+RESULTS_DIR: str = os.environ.get("RESULTS_DIR", "results")
+LOGS_DIR: str = os.environ.get("LOGS_DIR", "logs")
 RESULTS_CSV: str = f"{RESULTS_DIR}/results.csv"
 RESULTS_JSON: str = f"{RESULTS_DIR}/results.json"
 

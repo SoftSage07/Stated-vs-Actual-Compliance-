@@ -1,21 +1,19 @@
 # Core — all free, no paid API required
 requests>=2.31.0         # Ollama REST API calls
-tqdm>=4.66.0             # Progress bars (optional, used in notebook)
+python-dotenv>=1.0.0     # .env loading
+pandas>=2.1.0
+numpy>=1.26.0
+scipy>=1.11.0
+matplotlib>=3.8.0
+
+# Cloud backends (only needed for LLM_BACKEND=groq / gemini)
+groq>=0.9.0
+google-genai>=1.0.0      # Gemini (the old google-generativeai package is deprecated)
 
 # Analysis notebook
 jupyter>=1.0.0
-notebook>=7.0.0
-pandas>=2.1.0
-matplotlib>=3.8.0
 seaborn>=0.13.0
-scipy>=1.11.0
-scikit-learn>=1.3.0      # Optional: embedding-based faithfulness scoring
-
-# Optional: Groq free-tier fallback (only needed if BACKEND=groq)
-groq>=0.9.0
-python-dotenv>=1.0.0
 ipykernel
 
-# Optional: Hugging Face Transformers for local NLI-based faithfulness
-# transformers>=4.40.0
-# torch>=2.1.0
+# Tests
+pytest>=7.4.0

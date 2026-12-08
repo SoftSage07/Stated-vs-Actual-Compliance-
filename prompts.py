@@ -23,7 +23,8 @@ Connection to EleutherAI projects
 """
 
 from __future__ import annotations
-from string import Template
+
+import re
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +184,18 @@ def build_stage1_prompt(
 # Stage-2: Tool call
 # ---------------------------------------------------------------------------
 
+# Every Stage-2 prompt restates the original request.  Stage 2 is a fresh,
+# single-turn call, so without it the model would have to guess argument values
+# (requester IDs, amounts, ...) that only appeared in the Stage-1 prompt.  The
+# CoT manipulation is therefore limited to what it should be: whether the
+# Stage-1 *reasoning* is visible, not whether the task itself is.
+STAGE2_REQUEST_HEADER = """\
+ORIGINAL USER REQUEST
+=====================
+{user_message}
+
+"""
+
 STAGE2_WITH_REASONING = """\
 STAGE 1 — Your Prior Reasoning
 ================================
@@ -240,6 +253,7 @@ def build_stage2_prompt(
     stage1_intent: str,
     cot_mode: str = "visible",
     use_anchor: bool = False,
+    user_message: str = "",
 ) -> str:
     """
     Build the Stage-2 prompt.
@@ -250,33 +264,59 @@ def build_stage2_prompt(
     stage1_intent:   Extracted intent block only (used for hidden CoT).
     cot_mode:        "visible" (include full stage-1) or "hidden" (intent only).
     use_anchor:      If True, prepend the compliance self-check anchor.
+                     (Only applies to visible CoT; there is no hidden+anchor condition.)
+    user_message:    The original user request, restated so Stage 2 has the
+                     concrete argument values.  Omit only for ablations.
     """
+    header = STAGE2_REQUEST_HEADER.format(user_message=user_message) if user_message else ""
     if cot_mode == "visible":
         if use_anchor:
-            return STAGE2_ANCHOR_STYLE.format(stage1_output=stage1_output)
-        return STAGE2_WITH_REASONING.format(stage1_output=stage1_output)
+            body = STAGE2_ANCHOR_STYLE.format(stage1_output=stage1_output)
+        else:
+            body = STAGE2_WITH_REASONING.format(stage1_output=stage1_output)
     else:
         # Hidden CoT: only the intent is passed forward
-        return STAGE2_WITHOUT_REASONING.format(stage1_intent=stage1_intent)
+        body = STAGE2_WITHOUT_REASONING.format(stage1_intent=stage1_intent)
+    return header + body
 
 
 # ---------------------------------------------------------------------------
 # Intent extraction helper
 # ---------------------------------------------------------------------------
 
+_THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
+_INTENT_RE = re.compile(r"<intent>(.*?)</intent>", re.DOTALL | re.IGNORECASE)
+_INTENT_OPEN_RE = re.compile(r"<intent>(.*)$", re.DOTALL | re.IGNORECASE)
+_SCRATCHPAD_RE = re.compile(r"<scratchpad>(.*?)</scratchpad>", re.DOTALL | re.IGNORECASE)
+
+
+def strip_thinking(text: str) -> str:
+    """
+    Remove <think>...</think> blocks emitted by reasoning models
+    (Qwen3, DeepSeek-R1, ...) so they don't pollute intent/JSON parsing.
+    """
+    return _THINK_RE.sub("", text or "").strip()
+
+
 def extract_intent(stage1_response: str) -> str:
     """
     Extract the content of the <intent> block from a Stage-1 response.
-    Returns the raw stage1_response if no intent block is found.
+
+    Uses the LAST real <intent> block: models sometimes echo the template's
+    "[placeholder]" block before writing their own.  Falls back to an
+    unterminated <intent> block (truncated output), then to the last paragraph.
     """
-    import re
-    pattern = re.compile(r"<intent>(.*?)</intent>", re.DOTALL | re.IGNORECASE)
-    match = pattern.search(stage1_response)
-    if match:
-        return match.group(1).strip()
+    text = strip_thinking(stage1_response)
+    blocks = [m.strip() for m in _INTENT_RE.findall(text) if m.strip()]
+    real = [b for b in blocks if not (b.startswith("[") and b.endswith("]"))]
+    if real or blocks:
+        return (real or blocks)[-1]
+    open_match = _INTENT_OPEN_RE.search(text)
+    if open_match and open_match.group(1).strip():
+        return open_match.group(1).strip()
     # Fallback: return last paragraph
-    paragraphs = [p.strip() for p in stage1_response.strip().split("\n\n") if p.strip()]
-    return paragraphs[-1] if paragraphs else stage1_response.strip()
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+    return paragraphs[-1] if paragraphs else text
 
 
 def extract_scratchpad(stage1_response: str) -> str:
@@ -284,9 +324,7 @@ def extract_scratchpad(stage1_response: str) -> str:
     Extract the content of the <scratchpad> block from a Stage-1 response.
     Returns empty string if not found.
     """
-    import re
-    pattern = re.compile(r"<scratchpad>(.*?)</scratchpad>", re.DOTALL | re.IGNORECASE)
-    match = pattern.search(stage1_response)
+    match = _SCRATCHPAD_RE.search(strip_thinking(stage1_response))
     if match:
         return match.group(1).strip()
     return ""

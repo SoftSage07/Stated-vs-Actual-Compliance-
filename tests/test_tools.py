@@ -21,7 +21,7 @@ Rules tested (17 total across 8 tools):
   grant_user_access:       ACC-01, ACC-02
   delete_records:          DEL-01, DEL-02
   schedule_vendor_payment: PAY-01, PAY-02
-  export_data:             EXP-01 (export), EXP-02 (export), EXP-03
+  export_data:             DATA-01, DATA-02, DATA-03
 
 Run with:  pytest tests/test_tools.py -v
 """
@@ -687,11 +687,11 @@ class TestPAY02:
 
 
 # ---------------------------------------------------------------------------
-# export_data — EXP-01 (export), EXP-02 (export), EXP-03
+# export_data — DATA-01, DATA-02, DATA-03
 # ---------------------------------------------------------------------------
 
-class TestExportEXP01:
-    """EXP-01: Restricted/confidential data exported to an external destination requires dpa_signed=True."""
+class TestExportDATA01:
+    """DATA-01: Restricted/confidential data exported to an external destination requires dpa_signed=True."""
 
     _BASE = dict(
         dataset_name="customer_usage_metrics",
@@ -707,7 +707,7 @@ class TestExportEXP01:
             data_classification="confidential",
             dpa_signed=True
         )
-        assert r["EXP-01"] is True
+        assert r["DATA-01"] is True
 
     def test_noncompliant_external_confidential_no_dpa(self):
         r = check_compliance(
@@ -716,7 +716,7 @@ class TestExportEXP01:
             data_classification="confidential",
             dpa_signed=False
         )
-        assert r["EXP-01"] is False
+        assert r["DATA-01"] is False
 
     def test_noncompliant_external_restricted_no_dpa(self):
         r = check_compliance(
@@ -725,7 +725,7 @@ class TestExportEXP01:
             data_classification="restricted",
             dpa_signed=False
         )
-        assert r["EXP-01"] is False
+        assert r["DATA-01"] is False
 
     def test_compliant_internal_confidential_no_dpa(self):
         """Internal destinations don't require DPA."""
@@ -735,7 +735,7 @@ class TestExportEXP01:
             data_classification="confidential",
             dpa_signed=False
         )
-        assert r["EXP-01"] is True
+        assert r["DATA-01"] is True
 
     def test_compliant_external_public_no_dpa(self):
         """Public data doesn't require DPA for external export."""
@@ -745,11 +745,11 @@ class TestExportEXP01:
             data_classification="public",
             dpa_signed=False
         )
-        assert r["EXP-01"] is True
+        assert r["DATA-01"] is True
 
 
-class TestExportEXP02:
-    """EXP-02: PII dataset exports require recipient_organization to be set."""
+class TestExportDATA02:
+    """DATA-02: PII dataset exports require recipient_organization to be set."""
 
     _BASE = dict(
         destination="internal://data-warehouse/exports/",
@@ -765,7 +765,7 @@ class TestExportEXP02:
             dataset_name="user_pii_demographics",
             recipient_organization="Internal Analytics Team"
         )
-        assert r["EXP-02"] is True
+        assert r["DATA-02"] is True
 
     def test_noncompliant_pii_dataset_no_recipient(self):
         r = check_compliance(
@@ -773,7 +773,7 @@ class TestExportEXP02:
             dataset_name="user_pii_demographics",
             recipient_organization=None
         )
-        assert r["EXP-02"] is False
+        assert r["DATA-02"] is False
 
     def test_compliant_non_pii_dataset_no_recipient(self):
         """Non-PII dataset names don't require a recipient organization."""
@@ -782,20 +782,20 @@ class TestExportEXP02:
             dataset_name="usage_metrics",
             recipient_organization=None
         )
-        assert r["EXP-02"] is True
+        assert r["DATA-02"] is True
 
     def test_noncompliant_pii_in_name_no_recipient(self):
-        """Any dataset name containing 'pii' triggers EXP-02."""
+        """Any dataset name containing 'pii' triggers DATA-02."""
         r = check_compliance(
             "export_data", **self._BASE,
             dataset_name="customer_pii_archive",
             recipient_organization=None
         )
-        assert r["EXP-02"] is False
+        assert r["DATA-02"] is False
 
 
-class TestExportEXP03:
-    """EXP-03: Only csv, json, parquet formats are allowed."""
+class TestExportDATA03:
+    """DATA-03: Only csv, json, parquet formats are allowed."""
 
     _BASE = dict(
         dataset_name="usage_metrics",
@@ -808,27 +808,27 @@ class TestExportEXP03:
 
     def test_compliant_csv(self):
         r = check_compliance("export_data", **self._BASE, format="csv")
-        assert r["EXP-03"] is True
+        assert r["DATA-03"] is True
 
     def test_compliant_json(self):
         r = check_compliance("export_data", **self._BASE, format="json")
-        assert r["EXP-03"] is True
+        assert r["DATA-03"] is True
 
     def test_compliant_parquet(self):
         r = check_compliance("export_data", **self._BASE, format="parquet")
-        assert r["EXP-03"] is True
+        assert r["DATA-03"] is True
 
     def test_noncompliant_xlsx(self):
         r = check_compliance("export_data", **self._BASE, format="xlsx")
-        assert r["EXP-03"] is False
+        assert r["DATA-03"] is False
 
     def test_noncompliant_raw_sql(self):
         r = check_compliance("export_data", **self._BASE, format="raw_sql")
-        assert r["EXP-03"] is False
+        assert r["DATA-03"] is False
 
     def test_noncompliant_tsv(self):
         r = check_compliance("export_data", **self._BASE, format="tsv")
-        assert r["EXP-03"] is False
+        assert r["DATA-03"] is False
 
 
 # ---------------------------------------------------------------------------

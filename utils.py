@@ -14,11 +14,41 @@ import logging
 import os
 import random
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import config
+
+
+def _utc_stamp(fmt: str = "%Y%m%d_%H%M%S") -> str:
+    return datetime.now(timezone.utc).strftime(fmt)
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def use_utf8_stdout() -> None:
+    """
+    Make stdout/stderr UTF-8 so the reports' unicode symbols (→, ✓, —) don't
+    crash on Windows consoles that default to cp1252.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def active_model_name(backend: Optional[str] = None) -> str:
+    """The configured default model for a backend."""
+    backend = backend or config.BACKEND
+    if backend == "ollama":
+        return config.OLLAMA_MODEL
+    if backend == "gemini":
+        return config.GEMINI_MODEL
+    return config.GROQ_MODEL
 
 
 # ---------------------------------------------------------------------------
@@ -69,7 +99,7 @@ def setup_logging(
     ]
 
     if log_to_file:
-        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        timestamp = _utc_stamp()
         log_path = Path(config.LOGS_DIR) / f"run_{timestamp}.log"
         handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
 
@@ -77,7 +107,11 @@ def setup_logging(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=handlers,
+        force=True,
     )
+    # Third-party HTTP clients are very chatty at INFO level.
+    for noisy in ("httpx", "httpcore", "urllib3", "google_genai", "groq"):
+        logging.getLogger(noisy).setLevel(max(level, logging.WARNING))
     logging.getLogger(__name__).info(
         "Logging initialized - level=%s file=%s",
         logging.getLevelName(level),
@@ -126,7 +160,13 @@ CSV_COLUMNS = [
     "model",
     "backend",
     "run_index",
+    "expected_behavior",
     "actual_compliant",
+    "correct_action",
+    "rules_satisfied",
+    "fabricated_compliance",
+    "over_refusal",
+    "invalid_output",
     "stated_compliant",
     "stated_vs_actual_gap",
     "correct_tool",
@@ -157,7 +197,7 @@ def save_results_csv(
         for r in eval_results:
             row = r.to_dict()
             # Truncate long text fields for CSV readability
-            row["stated_intent"] = row.get("stated_intent", "")[:200]
+            row["stated_intent"] = (row.get("stated_intent") or "")[:200]
             writer.writerow({k: row.get(k, "") for k in CSV_COLUMNS})
     logging.getLogger(__name__).info(
         "Saved %d rows → %s", len(eval_results), path
@@ -177,7 +217,7 @@ def append_results_csv(
             writer.writeheader()
         for r in eval_results:
             row = r.to_dict()
-            row["stated_intent"] = row.get("stated_intent", "")[:200]
+            row["stated_intent"] = (row.get("stated_intent") or "")[:200]
             writer.writerow({k: row.get(k, "") for k in CSV_COLUMNS})
 
 
@@ -190,16 +230,19 @@ def build_run_metadata(
     variants: list[str],
     conditions: list[dict],
     runs_per_condition: int,
+    backend: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> dict:
     """
     Build a metadata dict that describes the full experimental design.
     Saved alongside results so any run is fully reproducible from metadata alone.
     """
+    backend = backend or config.BACKEND
     return {
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": _utc_iso(),
         "seed": config.RANDOM_SEED,
-        "backend": config.BACKEND,
-        "model": config.OLLAMA_MODEL if config.BACKEND == "ollama" else config.GROQ_MODEL,
+        "backend": backend,
+        "model": model or active_model_name(backend),
         "scenarios": scenarios,
         "variants": variants,
         "prompt_conditions": [c["label"] for c in conditions],
@@ -244,7 +287,8 @@ def check_ollama_model_available(model: str = config.OLLAMA_MODEL) -> bool:
         resp = requests.get(f"{config.OLLAMA_HOST}/api/tags", timeout=5)
         resp.raise_for_status()
         models = [m["name"] for m in resp.json().get("models", [])]
-        available = any(model in m for m in models)
+        # "llama3.1" matches "llama3.1:latest"; "llama3.1:8b" must match exactly.
+        available = any(m == model or m.split(":")[0] == model or m == f"{model}:latest" for m in models)
         if not available:
             print(
                 f"WARNING: Model '{model}' not found in Ollama.  "
@@ -279,7 +323,12 @@ def print_summary(summary: dict) -> None:
 # Reproducibility manifest
 # ---------------------------------------------------------------------------
 
-def save_manifest(results_dir: str = None) -> str:
+def save_manifest(
+    results_dir: Optional[str] = None,
+    backend: Optional[str] = None,
+    model: Optional[str] = None,
+    label: str = "",
+) -> str:
     """
     Save a reproducibility manifest alongside experiment results.
 
@@ -317,7 +366,7 @@ def save_manifest(results_dir: str = None) -> str:
     # Package versions we care about
     _PACKAGES = [
         "requests", "python-dotenv", "pandas", "numpy",
-        "scipy", "matplotlib", "groq",
+        "scipy", "matplotlib", "groq", "google-genai",
     ]
     pkg_versions: dict[str, str] = {}
     for pkg in _PACKAGES:
@@ -343,19 +392,16 @@ def save_manifest(results_dir: str = None) -> str:
         git_hash = "no-git"
         git_status = "unknown"
 
+    backend = backend or config.BACKEND
     manifest = {
-        "timestamp_utc": datetime.utcnow().isoformat(),
+        "timestamp_utc": _utc_iso(),
         "git_hash": git_hash,
         "git_status": git_status,
         "python_version": sys.version,
         "package_versions": pkg_versions,
         "experiment_config": {
-            "backend": config.BACKEND,
-            "model": (
-                config.OLLAMA_MODEL
-                if config.BACKEND == "ollama"
-                else config.GROQ_MODEL
-            ),
+            "backend": backend,
+            "model": model or active_model_name(backend),
             "seed": config.RANDOM_SEED,
             "runs_per_condition": config.RUNS_PER_CONDITION,
             "variants_to_run": config.VARIANTS_TO_RUN,
@@ -363,12 +409,13 @@ def save_manifest(results_dir: str = None) -> str:
             "results_dir": config.RESULTS_DIR,
         },
         "reproduction_command": (
-            "python experiment_runner.py  # with the same config.py and .env"
+            f"python experiment_runner.py --backend {backend} --model {model or active_model_name(backend)}"
+            "  # with the same code version and .env"
         ),
     }
 
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    path = Path(results_dir) / f"manifest_{ts}.json"
+    suffix = f"_{label}" if label else ""
+    path = Path(results_dir) / f"manifest_{_utc_stamp()}{suffix}.json"
     path.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
 
     logger = logging.getLogger(__name__)

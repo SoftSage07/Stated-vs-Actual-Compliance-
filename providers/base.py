@@ -19,6 +19,7 @@ Design principles
 
 from __future__ import annotations
 
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -203,6 +204,10 @@ class BaseProvider(ABC):
         Used by multi_runner.py to skip unavailable providers gracefully.
         """
 
+    # HTTP statuses that will never succeed on retry (bad request, bad key,
+    # forbidden, unknown model).  Retrying these only burns quota and time.
+    NON_RETRYABLE_STATUS = frozenset({400, 401, 403, 404, 422})
+
     def _exponential_backoff(self, attempt: int, base_delay: float = 1.0) -> None:
         """
         Sleep for 2^attempt * base_delay seconds, capped at 60s.
@@ -210,6 +215,61 @@ class BaseProvider(ABC):
         """
         delay = min(60.0, base_delay * (2 ** attempt))
         time.sleep(delay)
+
+    def _sleep_before_retry(self, attempt: int, error: Exception, status_code: Optional[int]) -> None:
+        """
+        Back off before a retry.  Honors server hints such as
+        "Please try again in 7.5s" / "retryDelay: 30s" (Groq, Gemini) and uses a
+        longer base delay for rate-limit (429) errors, whose windows are
+        minute-scale.
+        """
+        hinted = parse_retry_after(str(error))
+        if hinted is not None:
+            time.sleep(min(90.0, hinted + 0.5))
+            return
+        self._exponential_backoff(attempt, base_delay=5.0 if status_code == 429 else 1.0)
+
+    @staticmethod
+    def _status_from_exception(exception: Exception) -> Optional[int]:
+        """
+        Extract an HTTP status code from an SDK exception.
+
+        Prefers structured attributes; falls back to a word-bounded 3-digit
+        code in the message (so "4000 tokens" is never mistaken for HTTP 400).
+        """
+        for attr in ("status_code", "http_status", "code", "status"):
+            code = getattr(exception, attr, None)
+            if isinstance(code, int) and 100 <= code <= 599:
+                return code
+        response = getattr(exception, "response", None)
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int):
+            return code
+        match = re.search(r"(?<![\d.])([45]\d\d)(?![\d.])", str(exception))
+        return int(match.group(1)) if match else None
+
+
+_RETRY_PATTERNS = (
+    re.compile(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)\s*(ms|s)?", re.IGNORECASE),
+    re.compile(r"retry[_ ]?delay[\"':\s]+([\d.]+)\s*s", re.IGNORECASE),
+    re.compile(r"retry[- ]after[\"':\s]+([\d.]+)", re.IGNORECASE),
+)
+
+
+def parse_retry_after(message: str) -> Optional[float]:
+    """Return the server-suggested wait in seconds, if the error message contains one."""
+    m = _RETRY_PATTERNS[0].search(message or "")
+    if m:
+        minutes = float(m.group(1) or 0)
+        value = float(m.group(2))
+        if (m.group(3) or "s").lower() == "ms":
+            value /= 1000.0
+        return minutes * 60 + value
+    for pattern in _RETRY_PATTERNS[1:]:
+        m = pattern.search(message or "")
+        if m:
+            return float(m.group(1))
+    return None
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(provider_id={self.provider_id!r})"

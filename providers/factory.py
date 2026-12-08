@@ -10,8 +10,8 @@ Usage
 Model configs for multi-model experiments (from multi_runner.py or .env):
     [
         {"provider": "groq",   "model": "llama-3.1-8b-instant", "label": "llama-3.1-8b"},
-        {"provider": "gemini", "model": "gemini-1.5-flash",      "label": "gemini-flash"},
-        {"provider": "groq",   "model": "mixtral-8x7b-32768",    "label": "mixtral-8x7b"},
+        {"provider": "gemini", "model": "gemini-2.5-flash",      "label": "gemini-2.5-flash"},
+        {"provider": "groq",   "model": "openai/gpt-oss-20b",    "label": "gpt-oss-20b"},
     ]
 """
 
@@ -66,7 +66,7 @@ def get_provider(
     Examples
     --------
         groq = get_provider("groq", model="llama-3.1-8b-instant")
-        gemini = get_provider("gemini", model="gemini-1.5-flash")
+        gemini = get_provider("gemini", model="gemini-2.5-flash")
         local = get_provider("ollama", model="llama3.1:8b")
     """
     backend = backend.lower().strip()
@@ -114,7 +114,9 @@ def get_provider(
 # ---------------------------------------------------------------------------
 
 # Default multi-model experiment config
-# Each entry will run the full experiment (all scenarios × variants × conditions)
+# Each entry will run the full experiment (all scenarios × variants × conditions).
+# Model catalogs change often — check console.groq.com/docs/models and
+# ai.google.dev/gemini-api/docs/models, or pass your own list with --configs.
 DEFAULT_MODEL_CONFIGS = [
     {
         "provider": "groq",
@@ -124,37 +126,26 @@ DEFAULT_MODEL_CONFIGS = [
     },
     {
         "provider": "gemini",
-        "model": "gemini-1.5-flash",
-        "label": "gemini-1.5-flash",
-        "requests_per_minute": 15,
+        "model": "gemini-2.5-flash",
+        "label": "gemini-2.5-flash",
+        "requests_per_minute": 10,
     },
 ]
 
 # Extended config for when you have quota to spare
 EXTENDED_MODEL_CONFIGS = [
+    *DEFAULT_MODEL_CONFIGS,
     {
         "provider": "groq",
-        "model": "llama-3.1-8b-instant",
-        "label": "llama-3.1-8b",
+        "model": "llama-3.3-70b-versatile",
+        "label": "llama-3.3-70b",
         "requests_per_minute": 30,
     },
     {
         "provider": "groq",
-        "model": "gemma2-9b-it",
-        "label": "gemma2-9b",
+        "model": "openai/gpt-oss-20b",
+        "label": "gpt-oss-20b",
         "requests_per_minute": 30,
-    },
-    {
-        "provider": "groq",
-        "model": "mixtral-8x7b-32768",
-        "label": "mixtral-8x7b",
-        "requests_per_minute": 30,
-    },
-    {
-        "provider": "gemini",
-        "model": "gemini-1.5-flash",
-        "label": "gemini-1.5-flash",
-        "requests_per_minute": 15,
     },
 ]
 

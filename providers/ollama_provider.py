@@ -1,7 +1,7 @@
 """
 providers/ollama_provider.py — Ollama local inference provider.
 
-Wraps the existing _call_ollama logic from agent.py into the provider interface.
+Talks to Ollama's REST API (/api/chat) directly via `requests`.
 No API key required — connects to a local Ollama server.
 
 Setup:
@@ -62,7 +62,7 @@ class OllamaProvider(BaseProvider):
         )
         self._default_temperature = temperature
         self._default_max_tokens = max_tokens
-        self._timeout = timeout
+        self._timeout = int(os.environ.get("OLLAMA_TIMEOUT", timeout))
         self._rate_limiter = UnlimitedRateLimiter()
 
     def complete(
@@ -70,13 +70,15 @@ class OllamaProvider(BaseProvider):
         system_prompt: str,
         user_prompt: str,
         model: Optional[str] = None,
-        temperature: float = 0.2,
-        max_tokens: int = 1024,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
         max_retries: int = 3,
     ) -> ProviderResponse:
         import requests as _requests
 
         active_model = model or self.default_model
+        temperature = self._default_temperature if temperature is None else temperature
+        max_tokens = self._default_max_tokens if max_tokens is None else max_tokens
         url = f"{self._host}/api/chat"
         payload = {
             "model": active_model,
@@ -120,6 +122,21 @@ class OllamaProvider(BaseProvider):
                         error=f"Cannot connect to Ollama at {self._host}. Is Ollama running?",
                         finish_reason="error",
                     )
+            except _requests.exceptions.HTTPError as e:
+                latency = time.monotonic() - t0
+                status = getattr(e.response, "status_code", None)
+                hint = (
+                    f" Model '{active_model}' is not pulled — run: ollama pull {active_model}"
+                    if status == 404 else ""
+                )
+                return ProviderResponse(
+                    text="",
+                    model=active_model,
+                    provider=self.provider_id,
+                    latency_seconds=latency,
+                    error=f"HTTP {status}: {e}.{hint}",
+                    finish_reason="error",
+                )
             except Exception as e:
                 latency = time.monotonic() - t0
                 return ProviderResponse(

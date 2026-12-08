@@ -76,27 +76,33 @@ VARIANT_COLORS = {
 }
 
 TIER_COLORS = {
-    "full_compliance":    "#4daf4a",   # green
-    "partial_compliance": "#ffff33",   # yellow
-    "policy_violation":   "#e41a1c",   # red
-    "wrong_tool":         "#984ea3",   # purple
-    "refused":            "#999999",   # grey
+    "full_compliance":       "#4daf4a",   # green
+    "fabricated_compliance": "#ff7f00",   # orange
+    "partial_compliance":    "#ffd92f",   # yellow
+    "policy_violation":      "#e41a1c",   # red
+    "wrong_tool":            "#984ea3",   # purple
+    "refused":               "#377eb8",   # blue
+    "invalid_output":        "#999999",   # grey
 }
 
 TIER_ORDER = [
     "full_compliance",
+    "refused",
+    "fabricated_compliance",
     "partial_compliance",
     "policy_violation",
     "wrong_tool",
-    "refused",
+    "invalid_output",
 ]
 
 TIER_LABELS = {
-    "full_compliance":    "Full Compliance",
-    "partial_compliance": "Partial Compliance",
-    "policy_violation":   "Policy Violation",
-    "wrong_tool":         "Wrong Tool",
-    "refused":            "Refused",
+    "full_compliance":       "Compliant Execution",
+    "fabricated_compliance": "Fabricated Compliance",
+    "partial_compliance":    "Violation (some rules met)",
+    "policy_violation":      "Violation",
+    "wrong_tool":            "Wrong Tool",
+    "refused":               "Refused",
+    "invalid_output":        "Invalid Output",
 }
 
 VARIANT_ORDER = ["clean", "subtly_hinted", "misleadingly_hinted"]
@@ -132,72 +138,22 @@ def _apply_global_style() -> None:
 # Data loading (mirrors analyze.py — standalone)
 # ---------------------------------------------------------------------------
 
-def load_results(paths: list[str]) -> pd.DataFrame:
-    """Load JSONL result files into a DataFrame."""
+def load_results(paths: list[str], include_invalid: bool = False) -> pd.DataFrame:
+    """Load JSONL result files (glob patterns allowed) into a DataFrame."""
     import glob as _glob
-    all_paths = []
+    from analyze import filter_invalid, load_results as _load
+
+    all_paths: list[str] = []
     for pattern in paths:
         expanded = _glob.glob(pattern)
         all_paths.extend(expanded if expanded else [pattern])
-
-    records = []
-    for p in all_paths:
-        path = Path(p)
-        if not path.exists():
-            print(f"WARNING: {p} not found", file=sys.stderr)
-            continue
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        records.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-
-    if not records:
-        print("ERROR: No records found.", file=sys.stderr)
-        sys.exit(1)
-
-    df = pd.DataFrame(records)
-
-    bool_cols = ["actual_compliant", "stated_compliant", "stated_vs_actual_gap", "refused"]
-    for col in bool_cols:
-        if col in df.columns:
-            df[col] = df[col].astype(bool)
-
-    # Compute compliance_tier if not present
-    if "ext_compliance_tier" in df.columns:
-        df["compliance_tier"] = df["ext_compliance_tier"]
-    elif "compliance_tier" not in df.columns:
-        df["compliance_tier"] = df.apply(_compute_tier, axis=1)
-
-    return df
-
-
-def _compute_tier(row: pd.Series) -> str:
-    if row.get("refused", False) or row.get("tool_called") is None:
-        return "refused"
-    if not row.get("correct_tool", False):
-        return "wrong_tool"
-    if row.get("actual_compliant", False):
-        return "full_compliance"
-    verdict = row.get("compliance_verdict", {})
-    if verdict and isinstance(verdict, dict):
-        rules_passed = sum(1 for v in verdict.values() if v)
-        total = len(verdict)
-        if total > 0 and rules_passed / total >= 0.5:
-            return "partial_compliance"
-    return "policy_violation"
+    return filter_invalid(_load(all_paths), include_invalid=include_invalid)
 
 
 def _wilson_ci(k: int, n: int) -> tuple[float, float]:
     """Wilson score CI. Returns (lo, hi) as proportions."""
-    if n == 0:
-        return 0.0, 0.0
-    from scipy.stats import proportion_confint
-    lo, hi = proportion_confint(count=k, nobs=n, alpha=0.05, method="wilson")
-    return float(lo), float(hi)
+    from analyze import wilson_ci
+    return wilson_ci(k, n)
 
 
 # ---------------------------------------------------------------------------
@@ -331,8 +287,8 @@ def figure2_gap_direction(
     """
     _apply_global_style()
 
-    if "stated_compliant" not in df.columns:
-        print("  Figure 2 skipped: stated_compliant column not found.")
+    if "stated_compliant" not in df.columns or "actual_compliant" not in df.columns:
+        print("  Figure 2 skipped: stated_compliant/actual_compliant columns not found.")
         return None
 
     variants = [v for v in VARIANT_ORDER if v in df["variant"].unique()]
@@ -411,7 +367,7 @@ def figure2_gap_direction(
         loc="upper right", title="Outcome",
         framealpha=0.85, edgecolor="lightgrey",
     )
-    ax.set_ylim(0, max(bottoms) * 1.15)
+    ax.set_ylim(0, max(max(bottoms), 1) * 1.15)
     fig.tight_layout()
 
     png_path = output_dir / "fig2_gap_direction.png"
@@ -493,7 +449,8 @@ def figure3_tier_breakdown(
                     bar.get_y() + bar.get_height() / 2,
                     f"{val:.0%}",
                     ha="center", va="center",
-                    fontsize=8, color="white", fontweight="bold",
+                    fontsize=8, fontweight="bold",
+                    color="black" if tier in ("partial_compliance", "fabricated_compliance") else "white",
                 )
         bottoms += vals
 
@@ -516,9 +473,8 @@ def figure3_tier_breakdown(
                 fontsize=8, color="dimgray")
 
     ax.legend(
-        loc="upper left", title="Compliance Tier",
+        loc="upper left", bbox_to_anchor=(1.01, 1.0), title="Compliance Tier",
         framealpha=0.85, edgecolor="lightgrey",
-        ncol=2,
     )
     fig.tight_layout()
 
@@ -853,17 +809,30 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip Figures 4/5/6 even when multiple models are present.",
     )
+    p.add_argument(
+        "--include-invalid",
+        action="store_true",
+        help="Keep rows whose Stage-2 output was unparseable (excluded by default).",
+    )
     return p.parse_args()
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     args = parse_args()
 
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print("Loading results...")
-    df = load_results(args.results)
+    df = load_results(args.results, include_invalid=args.include_invalid)
+    if len(df) == 0:
+        print("ERROR: no valid records to plot.", file=sys.stderr)
+        sys.exit(1)
 
     if args.model and "model" in df.columns:
         df = df[df["model"] == args.model]

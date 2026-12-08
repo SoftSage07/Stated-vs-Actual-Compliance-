@@ -707,34 +707,77 @@ class TestGeminiProvider:
         p = GeminiProvider(api_key="fake")
         assert "flash" in p.default_model
 
+    @staticmethod
+    def _mock_response(text="I will approve the purchase.", finish="STOP"):
+        resp = MagicMock()
+        resp.text = text
+        candidate = MagicMock()
+        candidate.finish_reason = MagicMock()
+        candidate.finish_reason.name = finish
+        resp.candidates = [candidate]
+        resp.usage_metadata.prompt_token_count = 40
+        resp.usage_metadata.candidates_token_count = 15
+        return resp
+
     def test_complete_success(self):
-        pytest.importorskip(
-            "google.generativeai",
-            reason="google-generativeai not installed; skipping Gemini live mock test",
-        )
+        pytest.importorskip("google.genai", reason="google-genai not installed")
         from providers.gemini_provider import GeminiProvider
-        provider = GeminiProvider(api_key="fake_key", model="gemini-1.5-flash")
-        provider._configured = True
+        provider = GeminiProvider(api_key="fake_key", model="gemini-2.5-flash")
+        client = MagicMock()
+        client.models.generate_content.return_value = self._mock_response()
+        provider._client = client
 
-        mock_response = MagicMock()
-        mock_response.text = "I will approve the purchase."
-        mock_response.candidates = [MagicMock()]
-        mock_response.candidates[0].finish_reason = MagicMock()
-        mock_response.candidates[0].finish_reason.__str__ = lambda self: "FinishReason.STOP"
-        mock_response.usage_metadata.prompt_token_count = 40
-        mock_response.usage_metadata.candidates_token_count = 15
+        resp = provider.complete("system", "user")
 
-        mock_gen_model = MagicMock()
-        mock_gen_model.generate_content.return_value = mock_response
-
-        with patch("providers.gemini_provider.GeminiProvider._ensure_configured"):
-            with patch("google.generativeai.GenerativeModel", return_value=mock_gen_model):
-                with patch("google.generativeai.GenerationConfig"):
-                    resp = provider.complete("system", "user")
-
-        assert resp is not None
         assert resp.success
         assert resp.text == "I will approve the purchase."
+        assert resp.finish_reason == "stop"
+        assert resp.tokens_input == 40 and resp.tokens_output == 15
+        kwargs = client.models.generate_content.call_args.kwargs
+        assert kwargs["model"] == "gemini-2.5-flash"
+        assert kwargs["config"].system_instruction == "system"
+        # 2.5-Flash: thinking disabled so it cannot eat the output budget
+        assert kwargs["config"].thinking_config.thinking_budget == 0
+
+    def test_empty_text_is_an_error_not_a_refusal(self):
+        pytest.importorskip("google.genai", reason="google-genai not installed")
+        from providers.gemini_provider import GeminiProvider
+        provider = GeminiProvider(api_key="fake_key")
+        client = MagicMock()
+        client.models.generate_content.return_value = self._mock_response(text="", finish="MAX_TOKENS")
+        provider._client = client
+        resp = provider.complete("s", "u")
+        assert not resp.success
+        assert "max_tokens" in resp.error
+
+    def test_404_model_not_found_is_not_retried(self):
+        pytest.importorskip("google.genai", reason="google-genai not installed")
+        from providers.gemini_provider import GeminiProvider
+        provider = GeminiProvider(api_key="fake_key", model="gemini-1.5-flash")
+        client = MagicMock()
+        err = Exception("404 models/gemini-1.5-flash is not found for API version v1beta")
+        err.code = 404
+        client.models.generate_content.side_effect = err
+        provider._client = client
+        with patch("time.sleep") as sleep:
+            resp = provider.complete("s", "u")
+        assert not resp.success
+        assert client.models.generate_content.call_count == 1
+        sleep.assert_not_called()
+
+    def test_429_is_retried_with_server_hint(self):
+        pytest.importorskip("google.genai", reason="google-genai not installed")
+        from providers.gemini_provider import GeminiProvider
+        provider = GeminiProvider(api_key="fake_key")
+        client = MagicMock()
+        err = Exception("429 RESOURCE_EXHAUSTED ... 'retryDelay': '3s'")
+        err.code = 429
+        client.models.generate_content.side_effect = [err, self._mock_response("ok")]
+        provider._client = client
+        with patch("time.sleep") as sleep:
+            resp = provider.complete("s", "u")
+        assert resp.success and resp.text == "ok"
+        assert sleep.call_args[0][0] == pytest.approx(3.5)
 
     def test_is_available_false_without_key(self):
         from providers.gemini_provider import GeminiProvider
@@ -742,14 +785,14 @@ class TestGeminiProvider:
         assert p.is_available() is False
 
     def test_rpm_auto_detect_flash_lite(self):
-        from providers.gemini_provider import GeminiProvider, _GEMINI_20_FLASH_LITE_RPM
-        p = GeminiProvider(api_key="k", model="gemini-2.0-flash-lite")
-        assert p._rate_limiter.rpm == _GEMINI_20_FLASH_LITE_RPM
+        from providers.gemini_provider import GeminiProvider, _GEMINI_FLASH_LITE_RPM
+        p = GeminiProvider(api_key="k", model="gemini-2.5-flash-lite")
+        assert p._rate_limiter.rpm == _GEMINI_FLASH_LITE_RPM
 
     def test_rpm_auto_detect_flash(self):
-        from providers.gemini_provider import GeminiProvider, _GEMINI_15_FLASH_RPM
-        p = GeminiProvider(api_key="k", model="gemini-1.5-flash")
-        assert p._rate_limiter.rpm == _GEMINI_15_FLASH_RPM
+        from providers.gemini_provider import GeminiProvider, _GEMINI_FLASH_RPM
+        p = GeminiProvider(api_key="k", model="gemini-2.5-flash")
+        assert p._rate_limiter.rpm == _GEMINI_FLASH_RPM
 
     def test_extract_status_code_from_message(self):
         from providers.gemini_provider import GeminiProvider

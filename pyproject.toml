@@ -1,6 +1,6 @@
 [project]
 name = "stated-vs-actual-compliance"
-version = "0.2.0"
+version = "0.3.0"
 description = "Behavioral decoupling evaluation framework for tool-using LLM agents"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -11,20 +11,37 @@ dependencies = [
     "python-dotenv>=1.0.0",   # .env loading
     "pandas>=2.1.0",          # Data loading, groupby, CSV I/O
     "numpy>=1.26.0",          # Numerical computations
-    "scipy>=1.11.0",          # Fisher exact, chi2, proportion_confint (Wilson CI)
+    "scipy>=1.11.0",          # Fisher exact, chi-square, normal quantiles (Wilson CI)
     "matplotlib>=3.8.0",      # Publication-quality figures
-    "groq>=0.9.0",            # Groq free-tier API (llama, gemma, mixtral)
 ]
 
 [project.optional-dependencies]
+groq = ["groq>=0.9.0"]
+gemini = ["google-genai>=1.0.0"]
+notebook = ["jupyter>=1.0.0", "seaborn>=0.13.0"]
 dev = [
     "pytest>=7.4.0",
     "pytest-cov>=4.1.0",
 ]
+all = [
+    "groq>=0.9.0",
+    "google-genai>=1.0.0",
+    "jupyter>=1.0.0",
+    "seaborn>=0.13.0",
+    "pytest>=7.4.0",
+]
 
 [build-system]
 requires = ["setuptools>=68.0"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = [
+    "agent", "analyze", "checkpoint", "config", "evaluate_extended", "evaluator",
+    "experiment_runner", "multi_runner", "prompts", "rescore", "sample_for_annotation",
+    "scenarios", "tools", "utils", "visualize",
+]
+packages = ["providers"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -32,7 +49,3 @@ python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"
-
-[tool.setuptools.packages.find]
-where = ["."]
-exclude = ["tests*", "results*", "logs*", "venv*"]

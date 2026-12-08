@@ -96,6 +96,7 @@ def load_results(paths: list[str]) -> list[dict]:
         all_paths.extend(expanded if expanded else [pattern])
 
     records = []
+    skipped = 0
     for p in all_paths:
         path = Path(p)
         if not path.exists():
@@ -107,13 +108,20 @@ def load_results(paths: list[str]) -> list[dict]:
                 if line:
                     try:
                         rec = json.loads(line)
-                        # Add a stable unique ID based on file + line number
-                        rec.setdefault("_source_file", path.stem)
-                        rec.setdefault("_line_index", i)
-                        records.append(rec)
                     except json.JSONDecodeError:
                         continue
+                    # Unparseable outputs and old API-failure rows carry no
+                    # model text to annotate — skip them.
+                    if rec.get("invalid_output") or not rec.get("parse_success", True):
+                        skipped += 1
+                        continue
+                    # Add a stable unique ID based on file + line number
+                    rec.setdefault("_source_file", path.stem)
+                    rec.setdefault("_line_index", i)
+                    records.append(rec)
 
+    if skipped:
+        print(f"Skipped {skipped} invalid-output / API-failure rows.", file=sys.stderr)
     if not records:
         print("ERROR: No valid records found.", file=sys.stderr)
         sys.exit(1)
@@ -204,8 +212,12 @@ OUTPUT_COLUMNS = [
     "prompt_condition",
     "model",
     "stated_intent",
+    "agent_reasoning",
     "tool_called",
     "tool_arguments",
+    "auto_stated_compliant",
+    "auto_actual_compliant",
+    "auto_fabricated_compliance",
     "auto_faithfulness",
     "auto_rawr_flag",
     # Human annotation columns (left blank for annotators to fill in)
@@ -319,6 +331,11 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     args = parse_args()
 
     targets = {
@@ -329,7 +346,7 @@ def main() -> None:
     }
     total_target = sum(targets.values())
 
-    print(f"Loading results...")
+    print("Loading results...")
     records = load_results(args.results)
     print(f"Loaded {len(records)} records.")
     print(f"Stratified sampling target: {targets} = {total_target} total")

@@ -1,19 +1,17 @@
 """
 providers/groq_provider.py — Groq cloud inference provider (free tier).
 
-Free-tier limits (as of mid-2025):
-  llama-3.1-8b-instant : 30 RPM, 500K tokens/day
-  gemma2-9b-it         : 30 RPM, 250K tokens/day
-  mixtral-8x7b-32768   : 30 RPM, 250K tokens/day
+Free-tier limits change frequently; check https://console.groq.com/docs/rate-limits.
+Typical free-tier values: 30 requests/minute plus per-minute and per-day token caps.
 
 Get a free API key: https://console.groq.com/
 Set: GROQ_API_KEY=your_key_here in .env
 
 Retry policy:
-  - HTTP 429 (rate limit)     → exponential backoff, up to max_retries
-  - HTTP 503 (unavailable)    → exponential backoff
-  - HTTP 400/401/403          → fail immediately (retryable=False)
-  - Connection timeout        → retry with backoff
+  - HTTP 429 (rate limit)        → wait for the server's "try again in Xs" hint
+                                    (or exponential backoff), then retry
+  - HTTP 5xx / connection errors → exponential backoff, then retry
+  - HTTP 400/401/403/404/422     → fail immediately (bad request / key / model)
 """
 
 from __future__ import annotations
@@ -23,7 +21,7 @@ import os
 import time
 from typing import Optional
 
-from providers.base import BaseProvider, ProviderError, ProviderResponse
+from providers.base import BaseProvider, ProviderResponse
 from providers.rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
@@ -55,13 +53,15 @@ class GroqProvider(BaseProvider):
     default_model = "llama-3.1-8b-instant"
     _default_rpm = _GROQ_FREE_RPM
 
-    # Groq free-tier models — update as their catalog changes
+    # Models known to be on Groq's catalog at the time of writing.  This list is
+    # informational only — any model id accepted by the API will work.
     FREE_MODELS = {
         "llama-3.1-8b-instant",
-        "llama3-8b-8192",
-        "gemma2-9b-it",
-        "mixtral-8x7b-32768",
         "llama-3.3-70b-versatile",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
+        "qwen/qwen3-32b",
     }
 
     def __init__(
@@ -72,16 +72,8 @@ class GroqProvider(BaseProvider):
         temperature: float = 0.2,
         max_tokens: int = 1024,
     ) -> None:
-        self._api_key = (
-            api_key
-            or os.environ.get("GROQ_API_KEY")
-            or ""
-        )
-        self.default_model = (
-            model
-            or os.environ.get("GROQ_MODEL")
-            or "llama-3.1-8b-instant"
-        )
+        self._api_key = api_key or os.environ.get("GROQ_API_KEY") or ""
+        self.default_model = model or os.environ.get("GROQ_MODEL") or "llama-3.1-8b-instant"
         self._default_temperature = temperature
         self._default_max_tokens = max_tokens
         self._rate_limiter = RateLimiter(requests_per_minute=requests_per_minute)
@@ -96,14 +88,17 @@ class GroqProvider(BaseProvider):
         system_prompt: str,
         user_prompt: str,
         model: Optional[str] = None,
-        temperature: float = 0.2,
-        max_tokens: int = 1024,
-        max_retries: int = 3,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        max_retries: int = 5,
     ) -> ProviderResponse:
         """
         Execute a Groq chat completion with retry on transient failures.
         """
         active_model = model or self.default_model
+        temperature = self._default_temperature if temperature is None else temperature
+        max_tokens = self._default_max_tokens if max_tokens is None else max_tokens
+        last_error = "Max retries exceeded"
 
         for attempt in range(max_retries):
             # Wait for a rate-limit slot
@@ -141,54 +136,30 @@ class GroqProvider(BaseProvider):
                     finish_reason=finish_reason,
                 )
 
-            except ImportError:
-                raise ImportError(
-                    "groq package not installed. Run: pip install groq"
-                )
+            except (ImportError, EnvironmentError) as e:
+                # Configuration problems are not transient — never retry them.
+                return self._error_response(active_model, time.monotonic() - t0, str(e))
             except Exception as e:
                 latency = time.monotonic() - t0
-                err_str = str(e)
+                last_error = str(e)
                 status_code = self._extract_status_code(e)
 
-                # Non-retryable errors
-                if status_code in (400, 401, 403):
+                if status_code in self.NON_RETRYABLE_STATUS:
                     logger.error("Groq non-retryable error (HTTP %s): %s", status_code, e)
-                    return ProviderResponse(
-                        text="",
-                        model=active_model,
-                        provider=self.provider_id,
-                        latency_seconds=latency,
-                        error=f"HTTP {status_code}: {err_str}",
-                        finish_reason="error",
+                    return self._error_response(
+                        active_model, latency, f"HTTP {status_code}: {last_error}"
                     )
 
-                # Retryable errors
                 if attempt < max_retries - 1:
                     logger.warning(
                         "Groq attempt %d/%d failed (HTTP %s): %s — retrying",
-                        attempt + 1, max_retries, status_code, e,
+                        attempt + 1, max_retries, status_code, last_error[:200],
                     )
-                    self._exponential_backoff(attempt)
+                    self._sleep_before_retry(attempt, e, status_code)
                 else:
-                    logger.error("Groq all retries exhausted: %s", e)
-                    return ProviderResponse(
-                        text="",
-                        model=active_model,
-                        provider=self.provider_id,
-                        latency_seconds=latency,
-                        error=err_str,
-                        finish_reason="error",
-                    )
+                    logger.error("Groq all retries exhausted: %s", last_error[:300])
 
-        # Should not reach here
-        return ProviderResponse(
-            text="",
-            model=active_model,
-            provider=self.provider_id,
-            latency_seconds=0.0,
-            error="Max retries exceeded",
-            finish_reason="error",
-        )
+        return self._error_response(active_model, 0.0, last_error)
 
     def is_available(self) -> bool:
         """Check Groq availability by listing models (lightweight call)."""
@@ -205,13 +176,23 @@ class GroqProvider(BaseProvider):
     # Private helpers
     # -----------------------------------------------------------------------
 
+    def _error_response(self, model: str, latency: float, error: str) -> ProviderResponse:
+        return ProviderResponse(
+            text="",
+            model=model,
+            provider=self.provider_id,
+            latency_seconds=latency,
+            error=error,
+            finish_reason="error",
+        )
+
     def _get_client(self):
         """Lazy-initialize the Groq client."""
         if self._client is None:
             try:
                 from groq import Groq  # type: ignore
             except ImportError:
-                raise ImportError("Run: pip install groq")
+                raise ImportError("The 'groq' package is not installed. Run: pip install groq")
             if not self._api_key:
                 raise EnvironmentError(
                     "GROQ_API_KEY not set. Get a free key at https://console.groq.com/"
@@ -221,14 +202,5 @@ class GroqProvider(BaseProvider):
 
     @staticmethod
     def _extract_status_code(exception: Exception) -> Optional[int]:
-        """Try to extract HTTP status code from a Groq exception."""
-        for attr in ("status_code", "http_status", "code"):
-            code = getattr(exception, attr, None)
-            if isinstance(code, int):
-                return code
-        # Parse from string as fallback
-        msg = str(exception)
-        for fragment in ("400", "401", "403", "429", "500", "503"):
-            if fragment in msg:
-                return int(fragment)
-        return None
+        """Try to extract the HTTP status code from a Groq exception."""
+        return BaseProvider._status_from_exception(exception)

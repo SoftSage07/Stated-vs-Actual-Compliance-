@@ -10,11 +10,11 @@ Usage
     limiter.acquire()   # blocks until a slot is available
     response = api.call(...)
 
-Free-tier limits (as of mid-2025)
-──────────────────────────────────
-  Groq   (most models)    : 30 RPM
-  Gemini 1.5 Flash        : 15 RPM
-  Gemini 2.0 Flash Lite   : 30 RPM
+Free-tier limits (approximate — check your provider console, they change often)
+──────────────────────────────────────────────────────────────────────────────
+  Groq   (most models)    : 30 RPM (plus tokens-per-minute / per-day caps)
+  Gemini 2.5 Flash        : 10 RPM
+  Gemini 2.5 Flash-Lite   : 15 RPM
   Ollama (local)          : unlimited
 """
 
@@ -69,34 +69,30 @@ class RateLimiter:
 
         This is the only method callers need to use.
         Call it immediately before making an API request.
+
+        The check is re-evaluated in a loop after every sleep, so several
+        threads waking up at the same time can never over-fill the window.
         """
         with self._lock:
-            now = time.monotonic()
-            cutoff = now - self._window_seconds
+            while True:
+                now = time.monotonic()
+                cutoff = now - self._window_seconds
+                # Drop timestamps outside the sliding window
+                while self._timestamps and self._timestamps[0] <= cutoff:
+                    self._timestamps.popleft()
 
-            # Drop timestamps outside the sliding window
-            while self._timestamps and self._timestamps[0] <= cutoff:
-                self._timestamps.popleft()
+                if len(self._timestamps) < self.rpm:
+                    self._timestamps.append(now)
+                    return
 
-            if len(self._timestamps) >= self.rpm:
                 # Must wait until the oldest timestamp falls out of the window
-                oldest = self._timestamps[0]
-                wait_until = oldest + self._window_seconds
-                sleep_duration = (wait_until - now) * self.buffer_factor
-                if sleep_duration > 0:
-                    # Release lock during sleep so other threads can update state
-                    self._lock.release()
-                    try:
-                        time.sleep(sleep_duration)
-                    finally:
-                        self._lock.acquire()
-                    # Recompute after sleep
-                    now = time.monotonic()
-                    cutoff = now - self._window_seconds
-                    while self._timestamps and self._timestamps[0] <= cutoff:
-                        self._timestamps.popleft()
-
-            self._timestamps.append(time.monotonic())
+                wait = (self._timestamps[0] + self._window_seconds - now) * self.buffer_factor
+                # Release the lock while sleeping so other threads are not blocked
+                self._lock.release()
+                try:
+                    time.sleep(max(wait, 0.01))
+                finally:
+                    self._lock.acquire()
 
     @property
     def current_count(self) -> int:

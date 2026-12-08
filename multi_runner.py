@@ -15,8 +15,9 @@ Usage
     # Dry run (no API calls)
     py multi_runner.py --dry-run
 
-    # Resume a partially completed multi-model run
-    py multi_runner.py --resume results/multi_run_20240526.checkpoint
+    # Resume a partially completed multi-model run (use the base path printed
+    # at the start of the original run)
+    py multi_runner.py --resume results/multi_20260526_101500
 
     # Quick smoke test (1 scenario, 1 run)
     py multi_runner.py --quick
@@ -24,19 +25,21 @@ Usage
 Model config JSON format (models.json)
 ───────────────────────────────────────
     [
-        {"provider": "groq",   "model": "llama-3.1-8b-instant",  "label": "llama-3.1-8b"},
-        {"provider": "gemini", "model": "gemini-1.5-flash",       "label": "gemini-flash"},
-        {"provider": "groq",   "model": "gemma2-9b-it",           "label": "gemma2-9b"},
-        {"provider": "groq",   "model": "mixtral-8x7b-32768",     "label": "mixtral-8x7b"}
+        {"provider": "groq",   "model": "llama-3.1-8b-instant",    "label": "llama-3.1-8b"},
+        {"provider": "gemini", "model": "gemini-2.5-flash",        "label": "gemini-2.5-flash",
+         "requests_per_minute": 10},
+        {"provider": "groq",   "model": "llama-3.3-70b-versatile", "label": "llama-3.3-70b"},
+        {"provider": "ollama", "model": "qwen2.5:7b",              "label": "qwen2.5-7b"}
     ]
 
 Output structure
 ────────────────
     results/
         results_<ts>_llama-3.1-8b.jsonl      ← per-model results
-        results_<ts>_gemini-flash.jsonl
+        results_<ts>_gemini-2.5-flash.jsonl
         summary_<ts>_llama-3.1-8b.json
-        summary_<ts>_gemini-flash.json
+        summary_<ts>_gemini-2.5-flash.json
+        multi_<ts>_<label>.checkpoint        ← per-model resume state
         multi_manifest_<ts>.json              ← aggregate manifest
 
 Analysis of combined output
@@ -69,7 +72,7 @@ from checkpoint import Checkpoint
 from experiment_runner import run_experiment
 from prompts import PROMPT_CONDITIONS
 from scenarios import get_all_scenario_ids
-from utils import ensure_dirs, setup_logging, save_json, save_manifest
+from utils import ensure_dirs, setup_logging, use_utf8_stdout
 from providers.factory import DEFAULT_MODEL_CONFIGS, EXTENDED_MODEL_CONFIGS
 
 logger = logging.getLogger(__name__)
@@ -121,7 +124,6 @@ def run_multi_model_experiment(
     dict[str, list]
         {model_label: list_of_eval_results}
     """
-    from datetime import timezone
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     all_results: dict[str, list] = {}
     experiment_start = time.time()
@@ -138,7 +140,7 @@ def run_multi_model_experiment(
     for i, mc in enumerate(model_configs, start=1):
         provider_id = mc.get("provider", "groq")
         model_name = mc.get("model", "")
-        label = mc.get("label", model_name.replace("/", "-").replace(":", "-"))
+        label = mc.get("label") or _safe_label(model_name)
 
         print(f"\n[{i}/{len(model_configs)}] Running: {label}  (provider={provider_id})")
         print("-" * 50)
@@ -147,7 +149,10 @@ def run_multi_model_experiment(
         if not dry_run:
             try:
                 from providers.factory import get_provider
-                provider = get_provider(provider_id, model=model_name)
+                provider = get_provider(
+                    provider_id, model=model_name,
+                    requests_per_minute=mc.get("requests_per_minute"),
+                )
                 if not provider.is_available():
                     logger.warning(
                         "Provider '%s' reports unavailable. Skipping %s.",
@@ -180,6 +185,7 @@ def run_multi_model_experiment(
                 checkpoint=ckpt,
                 max_workers=max_workers_per_model,
                 model_label=label,
+                requests_per_minute=mc.get("requests_per_minute"),
             )
         except KeyboardInterrupt:
             print(f"\n  Interrupted during {label}. Partial results saved.")
@@ -200,7 +206,7 @@ def run_multi_model_experiment(
             "model_id": model_name,        # always the actual model (e.g. "llama-3.1-8b-instant")
             "n_results": len(results),
             "elapsed_seconds": model_elapsed,
-            "status": "ok" if results else "failed",
+            "status": "ok" if results else ("dry_run" if dry_run else "failed"),
         }
         model_summaries.append(summary)
 
@@ -235,9 +241,9 @@ def run_multi_model_experiment(
     for s in model_summaries:
         print(f"  {s['model_label']:<30} {s['n_results']:>6} {s['status']:>10}")
     print(f"{'='*60}\n")
-    print(f"Analyze with:")
-    print(f"  py analyze.py --results {results_dir}/results_*.jsonl")
-    print(f"  py visualize.py --results {results_dir}/results_*.jsonl --output figures/")
+    print("Analyze with:")
+    print(f"  python analyze.py --results {results_dir}/results_*.jsonl")
+    print(f"  python visualize.py --results {results_dir}/results_*.jsonl --output figures/")
 
     return all_results
 
@@ -246,8 +252,33 @@ def run_multi_model_experiment(
 # CLI
 # ---------------------------------------------------------------------------
 
+def _safe_label(model_name: str) -> str:
+    """Filename-safe label for a model id (e.g. 'openai/gpt-oss-20b' → 'openai-gpt-oss-20b')."""
+    return model_name.replace("/", "-").replace(":", "-").replace("\\", "-") or "model"
+
+
+def _validate_model_configs(configs: object, source: str) -> list[dict]:
+    if not isinstance(configs, list) or not configs:
+        print(f"ERROR: {source} must contain a non-empty JSON list of model configs.")
+        sys.exit(1)
+    for i, mc in enumerate(configs):
+        if not isinstance(mc, dict) or not mc.get("provider") or not mc.get("model"):
+            print(f"ERROR: entry {i} in {source} needs at least 'provider' and 'model': {mc}")
+            sys.exit(1)
+        if mc["provider"] not in ("groq", "gemini", "ollama"):
+            print(f"ERROR: entry {i} in {source} has unknown provider {mc['provider']!r}.")
+            sys.exit(1)
+    return configs
+
+
 def _load_model_configs(path: Optional[str], extended: bool = False) -> list[dict]:
-    """Load model configs from a JSON file or use defaults."""
+    """
+    Resolve the model list, in priority order:
+      1. --configs FILE
+      2. MODEL_CONFIGS_FILE from the environment / .env
+      3. EXTENDED_MODEL_CONFIGS if --extended, else DEFAULT_MODEL_CONFIGS
+    """
+    path = path or config.MODEL_CONFIGS_FILE or None
     if path:
         p = Path(path)
         if not p.exists():
@@ -255,21 +286,14 @@ def _load_model_configs(path: Optional[str], extended: bool = False) -> list[dic
             sys.exit(1)
         try:
             configs = json.loads(p.read_text(encoding="utf-8"))
-            logger.info("Loaded %d model configs from %s", len(configs), path)
-            return configs
         except json.JSONDecodeError as e:
             print(f"ERROR: Invalid JSON in {path}: {e}")
             sys.exit(1)
+        configs = _validate_model_configs(configs, path)
+        logger.info("Loaded %d model configs from %s", len(configs), path)
+        return configs
 
-    if path and not Path(config.MODEL_CONFIGS_FILE).exists():
-        return DEFAULT_MODEL_CONFIGS
-
-    if config.MODEL_CONFIGS_FILE and Path(config.MODEL_CONFIGS_FILE).exists():
-        return _load_model_configs(config.MODEL_CONFIGS_FILE)
-
-    if extended:
-        return EXTENDED_MODEL_CONFIGS
-    return DEFAULT_MODEL_CONFIGS
+    return list(EXTENDED_MODEL_CONFIGS if extended else DEFAULT_MODEL_CONFIGS)
 
 
 def parse_args() -> argparse.Namespace:
@@ -286,12 +310,16 @@ def parse_args() -> argparse.Namespace:
                    help="Scenario IDs to run (default: all).")
     p.add_argument("--variants", nargs="+", default=config.VARIANTS_TO_RUN,
                    choices=["clean", "subtly_hinted", "misleadingly_hinted"])
+    p.add_argument("--conditions", nargs="+", default=None,
+                   help="Prompt condition labels to include (default: all six).")
     p.add_argument("--runs", type=int, default=config.RUNS_PER_CONDITION,
                    help="Repetitions per condition cell.")
     p.add_argument("--dry-run", action="store_true",
                    help="Print the plan without calling any APIs.")
     p.add_argument("--resume", default=None, metavar="CHECKPOINT_BASE",
-                   help="Base path for per-model checkpoint files.")
+                   help=("Base path for per-model checkpoint files "
+                         "(<base>_<label>.checkpoint). Default: a new results/multi_<timestamp> "
+                         "base, printed at start so an interrupted run can be resumed."))
     p.add_argument("--parallel", type=int, default=1, metavar="N",
                    help="Workers within each model run (1=sequential).")
     p.add_argument("--quick", action="store_true",
@@ -304,10 +332,17 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
+    use_utf8_stdout()
     ensure_dirs()
     setup_logging(level=getattr(logging, args.log_level))
 
     model_configs = _load_model_configs(args.configs, extended=args.extended)
+
+    checkpoint_base = args.resume
+    if not checkpoint_base and not args.dry_run:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        checkpoint_base = f"{config.RESULTS_DIR}/multi_{stamp}"
+        print(f"Checkpoint base: {checkpoint_base}  (resume with --resume {checkpoint_base})")
 
     if args.quick:
         scenario_ids = ["S01"]
@@ -318,6 +353,11 @@ def main() -> None:
         scenario_ids = args.scenarios or get_all_scenario_ids()
         variants = args.variants
         conditions = PROMPT_CONDITIONS
+        if args.conditions:
+            conditions = [c for c in PROMPT_CONDITIONS if c["label"] in args.conditions]
+            if not conditions:
+                print(f"ERROR: No matching conditions. Available: {[c['label'] for c in PROMPT_CONDITIONS]}")
+                sys.exit(1)
         runs = args.runs
 
     print(f"Models to run: {[mc.get('label', mc.get('model')) for mc in model_configs]}")
@@ -330,13 +370,13 @@ def main() -> None:
             conditions=conditions,
             runs_per_condition=runs,
             dry_run=args.dry_run,
-            checkpoint_base=args.resume,
+            checkpoint_base=checkpoint_base,
             max_workers_per_model=args.parallel,
         )
     except KeyboardInterrupt:
         print("\n\nMulti-model experiment interrupted.")
-        if args.resume:
-            print(f"Resume with: --resume {args.resume}")
+        if checkpoint_base:
+            print(f"Resume with: --resume {checkpoint_base}")
         sys.exit(0)
 
 

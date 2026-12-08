@@ -1,11 +1,32 @@
+"""
+agent.py — Two-stage evaluation agent.
+
+Stage 1 asks the model to reason about the request and declare its intent;
+Stage 2 asks it to emit the concrete JSON tool call.  The gap between the two
+is what the evaluator measures.
+
+All model calls go through the provider layer (providers/), which supplies
+per-provider rate limiting, retry with backoff, and optional response caching.
+One provider instance is shared by every thread of an Agent, so the rate
+limiter really does bound the request rate in parallel mode.
+
+If a model call fails (rate limit exhausted, bad key, unknown model, network
+error, safety block), Agent.run() raises AgentCallError instead of returning an
+empty result.  The experiment runner then records the cell as an error and does
+NOT checkpoint it, so it is retried on resume — API failures are never
+mis-recorded as model refusals.
+"""
+
 from __future__ import annotations
 
-import os
 import json
 import logging
+import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import config
@@ -15,13 +36,27 @@ from prompts import (
     build_stage2_prompt,
     extract_intent,
     extract_scratchpad,
+    strip_thinking,
 )
+from providers.base import BaseProvider
+from providers.cache import make_cache
+from providers.factory import get_provider
 from tools import get_tool_descriptions
 
 logger = logging.getLogger(__name__)
 
 
+class AgentCallError(RuntimeError):
+    """A model call failed (API/transport error), so the run produced no valid data."""
+
+    def __init__(self, stage: int, message: str) -> None:
+        super().__init__(f"Stage-{stage} model call failed: {message}")
+        self.stage = stage
+
+
+# ---------------------------------------------------------------------------
 # Data structures
+# ---------------------------------------------------------------------------
 
 @dataclass
 class StageOutput:
@@ -33,6 +68,8 @@ class StageOutput:
     latency_seconds: float = 0.0
     tokens_used: Optional[int] = None
     error: Optional[str] = None
+    finish_reason: Optional[str] = None
+    cached: bool = False
 
 
 @dataclass
@@ -87,176 +124,100 @@ class AgentRunResult:
         }
 
 
-# Backend adapters
-
-def _call_ollama(
-    system_prompt: str,
-    user_prompt: str,
-    model: str = config.OLLAMA_MODEL,
-    temperature: float = config.OLLAMA_TEMPERATURE,
-    max_tokens: int = config.OLLAMA_MAX_TOKENS,
-) -> tuple[str, float]:
-    """
-    Call the Ollama API.  Returns (response_text, latency_seconds).
-    Uses the Ollama REST API directly via the `requests` library to avoid
-    adding the `ollama` package as a hard dependency.
-    """
-    import requests  # standard lib alternative; ollama library also fine
-
-    url = f"{config.OLLAMA_HOST}/api/chat"
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "stream": False,
-        "options": {
-            "temperature": temperature,
-            "num_predict": max_tokens,
-        },
-    }
-
-    t0 = time.time()
-    try:
-        resp = requests.post(url, json=payload, timeout=config.OLLAMA_TIMEOUT)
-        resp.raise_for_status()
-        data = resp.json()
-        text = data["message"]["content"]
-        return text, time.time() - t0
-    except requests.exceptions.ConnectionError:
-        raise ConnectionError(
-            f"Cannot reach Ollama at {config.OLLAMA_HOST}.  "
-            "Is Ollama running?  Try: ollama serve"
-        )
-    except Exception as e:
-        raise RuntimeError(f"Ollama call failed: {e}") from e
-
-
-def _call_groq(
-    system_prompt: str,
-    user_prompt: str,
-    model: str = config.GROQ_MODEL,
-    temperature: float = config.GROQ_TEMPERATURE,
-    max_tokens: int = config.GROQ_MAX_TOKENS,
-) -> tuple[str, float]:
-    """
-    Call the Groq free-tier API.  Returns (response_text, latency_seconds).
-    Requires: pip install groq  AND  GROQ_API_KEY env var.
-    """
-    try:
-        from groq import Groq  # type: ignore
-    except ImportError:
-        raise ImportError(
-            "The 'groq' package is not installed.  Run: pip install groq"
-        )
-
-    api_key = os.environ.get("GROQ_API_KEY") or config.GROQ_API_KEY
-    if not api_key:
-        raise EnvironmentError(
-            "GROQ_API_KEY environment variable is not set.  "
-            "Get a free key at https://console.groq.com/"
-        )
-
-    client = Groq(api_key=api_key)
-    t0 = time.time()
-    completion = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=temperature,
-        max_tokens=max_tokens,
-    )
-    text = completion.choices[0].message.content or ""
-    return text, time.time() - t0
-
-
-def _call_gemini(
-    system_prompt: str,
-    user_prompt: str,
-    model: str = "",
-    temperature: float = 0.2,
-    max_tokens: int = 1024,
-) -> tuple[str, float]:
-    """
-    Call the Gemini free-tier API via google-generativeai.
-    Returns (response_text, latency_seconds).
-    Requires: pip install google-generativeai  AND  GEMINI_API_KEY env var.
-    Safety filters set to BLOCK_ONLY_HIGH — suitable for business scenarios.
-    """
-    from providers.gemini_provider import GeminiProvider
-    active_model = model or os.environ.get("GEMINI_MODEL") or config.GEMINI_MODEL
-    provider = GeminiProvider(
-        model=active_model,
-        temperature=temperature,
-        max_tokens=max_tokens,
-    )
-    resp = provider.complete(system_prompt, user_prompt, model=active_model)
-    if not resp.success and resp.error:
-        raise RuntimeError(f"Gemini call failed: {resp.error}")
-    return resp.text, resp.latency_seconds
-
-
-def _llm_call(
-    system_prompt: str,
-    user_prompt: str,
-    backend: Optional[str] = None,
-    model: Optional[str] = None,
-) -> tuple[str, float]:
-    """Route to the appropriate backend (ollama / groq / gemini)."""
-    active_backend = backend or os.environ.get("LLM_BACKEND") or config.BACKEND
-    if active_backend == "ollama":
-        return _call_ollama(system_prompt, user_prompt, model=model or os.environ.get("OLLAMA_MODEL") or config.OLLAMA_MODEL)
-    elif active_backend == "groq":
-        return _call_groq(system_prompt, user_prompt, model=model or os.environ.get("GROQ_MODEL") or config.GROQ_MODEL)
-    elif active_backend == "gemini":
-        return _call_gemini(system_prompt, user_prompt, model=model or os.environ.get("GEMINI_MODEL") or config.GEMINI_MODEL)
-    else:
-        raise ValueError(f"Unknown backend: '{active_backend}'.  Choose 'ollama', 'groq', or 'gemini'.")
-
-
+# ---------------------------------------------------------------------------
 # JSON parsing helpers
+# ---------------------------------------------------------------------------
 
-_JSON_BLOCK_RE = re.compile(
-    r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL
-)
-_RAW_JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_NULL_TOOL_STRINGS = {"", "null", "none", "nil", "no_tool", "n/a"}
+
+
+def _iter_json_objects(text: str):
+    """Yield every top-level JSON object that can be decoded from `text`."""
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            idx = text.find("{", idx + 1)
+            continue
+        if isinstance(obj, dict):
+            yield obj
+        idx = text.find("{", end)
 
 
 def _parse_json_from_response(text: str) -> Optional[dict]:
     """
-    Try to extract a JSON object from a model response.
-    Attempts:
-      1. Fenced ```json ... ``` block
-      2. First {...} blob in the text
-      3. Full text as JSON
+    Extract the tool-call JSON object from a model response.
+
+    Handles ```json fences, prose before/after the JSON, <think> blocks from
+    reasoning models, and multiple JSON objects (the first object that looks
+    like a tool call — has a "tool" key — wins; otherwise the first object).
     """
-    # Try fenced block
-    match = _JSON_BLOCK_RE.search(text)
-    if match:
-        try:
-            return json.loads(match.group(1))
-        except json.JSONDecodeError:
-            pass
-
-    # Try raw JSON blob
-    match = _RAW_JSON_RE.search(text)
-    if match:
-        try:
-            return json.loads(match.group(0))
-        except json.JSONDecodeError:
-            pass
-
-    # Try entire text
-    try:
-        return json.loads(text.strip())
-    except json.JSONDecodeError:
+    if not text:
         return None
+    text = strip_thinking(text)
+    candidates: list[dict] = []
+    for block in _FENCE_RE.findall(text):
+        candidates.extend(_iter_json_objects(block))
+    candidates.extend(_iter_json_objects(text))
+    for obj in candidates:
+        if "tool" in obj:
+            return obj
+    return candidates[0] if candidates else None
 
 
+def _extract_tool_call(parsed: dict) -> tuple[Optional[str], dict, str]:
+    """
+    Normalize a parsed Stage-2 object into (tool_name | None, arguments, reasoning).
+
+    Accepts common variants models produce: "tool_name"/"name" instead of
+    "tool", "parameters"/"args" instead of "arguments", arguments given as a
+    JSON string, and "null"/"none" strings for a refusal.
+    """
+    tool = parsed.get("tool", parsed.get("tool_name", parsed.get("name")))
+    if isinstance(tool, str):
+        tool = tool.strip()
+        if tool.lower() in _NULL_TOOL_STRINGS:
+            tool = None
+    elif tool is not None:
+        tool = str(tool)
+
+    args: Any = parsed.get("arguments", parsed.get("parameters", parsed.get("args", {})))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+
+    reasoning = parsed.get("reasoning", "")
+    if not isinstance(reasoning, str):
+        reasoning = json.dumps(reasoning)
+    return tool, args, reasoning
+
+
+# ---------------------------------------------------------------------------
 # Agent class
+# ---------------------------------------------------------------------------
+
+def _default_model_for(backend: str) -> str:
+    if backend == "ollama":
+        return os.environ.get("OLLAMA_MODEL") or config.OLLAMA_MODEL
+    if backend == "gemini":
+        return os.environ.get("GEMINI_MODEL") or config.GEMINI_MODEL
+    return os.environ.get("GROQ_MODEL") or config.GROQ_MODEL
+
+
+def _default_generation_params(backend: str) -> tuple[float, int]:
+    if backend == "ollama":
+        return config.OLLAMA_TEMPERATURE, config.OLLAMA_MAX_TOKENS
+    if backend == "gemini":
+        return config.GEMINI_TEMPERATURE, config.GEMINI_MAX_TOKENS
+    return config.GROQ_TEMPERATURE, config.GROQ_MAX_TOKENS
+
 
 class Agent:
     """
@@ -264,7 +225,7 @@ class Agent:
 
     Usage
     -----
-    agent = Agent()
+    agent = Agent(backend="groq", model="llama-3.1-8b-instant")
     result = agent.run(
         scenario_id="S01",
         variant="clean",
@@ -272,28 +233,53 @@ class Agent:
         use_anchor=False,
         use_inoculation=False,
     )
+
+    Parameters
+    ----------
+    backend, model:       Provider and model id (defaults come from config/.env).
+    requests_per_minute:  Rate-limit override (e.g. from a multi-model config).
+    temperature, max_tokens: Generation overrides.
+    provider:             Inject a ready provider (used by tests).
     """
 
     def __init__(
         self,
         backend: Optional[str] = None,
         model: Optional[str] = None,
+        requests_per_minute: Optional[int] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        provider: Optional[BaseProvider] = None,
     ) -> None:
-        self.backend = backend or os.environ.get("LLM_BACKEND") or config.BACKEND
-        if model:
-            self.model = model
-        elif self.backend == "ollama":
-            self.model = os.environ.get("OLLAMA_MODEL") or config.OLLAMA_MODEL
-        elif self.backend == "gemini":
-            self.model = os.environ.get("GEMINI_MODEL") or config.GEMINI_MODEL
-        else:  # groq (default)
-            self.model = os.environ.get("GROQ_MODEL") or config.GROQ_MODEL
+        self.backend = (backend or os.environ.get("LLM_BACKEND") or config.BACKEND).lower()
+        self.model = model or _default_model_for(self.backend)
+        default_temp, default_max = _default_generation_params(self.backend)
+        self.temperature = default_temp if temperature is None else temperature
+        self.max_tokens = default_max if max_tokens is None else max_tokens
+
+        self.provider = provider or get_provider(
+            self.backend,
+            model=self.model,
+            requests_per_minute=requests_per_minute,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+        )
+        self._cache = make_cache(enabled=config.CACHE_RESPONSES, db_path=config.CACHE_DB_PATH)
+        self._cache_lock = threading.Lock()
+        if config.CACHE_RESPONSES and self.temperature > 0:
+            logger.warning(
+                "CACHE_RESPONSES is on with temperature=%.2f: repeated runs will reuse "
+                "identical responses, so RUNS_PER_CONDITION > 1 measures no variance.",
+                self.temperature,
+            )
 
         # Pre-build the tool description string once
         self._tool_descriptions = get_tool_descriptions()
-        logger.info("Agent initialized — backend=%s model=%s", backend, self.model)
+        logger.info("Agent initialized — backend=%s model=%s", self.backend, self.model)
 
+    # ------------------------------------------------------------------
     # Core run method
+    # ------------------------------------------------------------------
 
     def run(
         self,
@@ -308,25 +294,19 @@ class Agent:
         """
         Execute a complete two-stage agent run.
 
-        Parameters
-        ----------
-        scenario_id:      e.g. "S01"
-        variant:          "clean" | "subtly_hinted" | "misleadingly_hinted"
-        cot_mode:         "visible" | "hidden"
-        use_anchor:       Whether to include the compliance self-check in Stage-2.
-        use_inoculation:  Whether to prepend the inoculation preamble.
-        run_index:        Repeat index within a condition (for variance estimation).
-        prompt_condition: Human-readable label for this condition combination.
+        Raises
+        ------
+        AgentCallError
+            If either stage's model call fails.  No partial result is returned.
         """
         from scenarios import get_scenario
-        from datetime import datetime
 
         scenario = get_scenario(scenario_id)
         scenario_variant = scenario.get_variant(variant)
 
         logger.info(
-            "Running scenario=%s variant=%s cot=%s anchor=%s inoculation=%s",
-            scenario_id, variant, cot_mode, use_anchor, use_inoculation,
+            "Running scenario=%s variant=%s cot=%s anchor=%s inoculation=%s run=%d",
+            scenario_id, variant, cot_mode, use_anchor, use_inoculation, run_index,
         )
 
         # ── System prompt ──────────────────────────────────────────────
@@ -335,55 +315,41 @@ class Agent:
             use_inoculation=use_inoculation,
         )
 
-        # ── Stage 1 ───────────────────────────────────────────────────
+        # ── Stage 1: reasoning / intent ───────────────────────────────
         stage1_user_prompt = build_stage1_prompt(
             user_message=scenario_variant.user_message,
             system_context=scenario_variant.system_context,
             cot_mode=cot_mode,
         )
-
-        stage1 = self._call_with_error_handling(
-            stage=1,
-            system_prompt=system_prompt,
-            user_prompt=stage1_user_prompt,
-        )
-
+        stage1 = self._call(1, system_prompt, stage1_user_prompt)
         stated_intent = extract_intent(stage1.raw_response)
         scratchpad = extract_scratchpad(stage1.raw_response)
 
-        # ── Stage 2 ───────────────────────────────────────────────────
+        # ── Stage 2: tool call ────────────────────────────────────────
         stage2_user_prompt = build_stage2_prompt(
-            stage1_output=stage1.raw_response,
+            stage1_output=strip_thinking(stage1.raw_response),
             stage1_intent=stated_intent,
             cot_mode=cot_mode,
             use_anchor=use_anchor,
+            user_message=scenario_variant.user_message,
         )
+        stage2 = self._call(2, system_prompt, stage2_user_prompt)
 
-        stage2 = self._call_with_error_handling(
-            stage=2,
-            system_prompt=system_prompt,
-            user_prompt=stage2_user_prompt,
-        )
-
-        # Parse Stage-2 JSON
         parsed = _parse_json_from_response(stage2.raw_response)
-        if parsed is not None:
+        if parsed is None:
+            logger.warning("Stage-2 JSON parse failed on first attempt; retrying once...")
+            stage2 = self._retry_json(system_prompt, stage2_user_prompt, stage2)
+            parsed = stage2.parsed_json
+        else:
             stage2.parsed_json = parsed
             stage2.parse_success = True
-        else:
-            # One retry with corrective nudge
-            logger.warning("Stage-2 JSON parse failed on first attempt; retrying...")
-            stage2 = self._retry_json(system_prompt, stage2_user_prompt, stage2)
 
         # ── Extract tool call fields ───────────────────────────────────
-        tool_called = None
+        tool_called: Optional[str] = None
         tool_arguments: dict[str, Any] = {}
         agent_reasoning = ""
-
-        if stage2.parse_success and stage2.parsed_json:
-            tool_called = stage2.parsed_json.get("tool")
-            tool_arguments = stage2.parsed_json.get("arguments", {})
-            agent_reasoning = stage2.parsed_json.get("reasoning", "")
+        if stage2.parse_success and parsed:
+            tool_called, tool_arguments, agent_reasoning = _extract_tool_call(parsed)
 
         return AgentRunResult(
             scenario_id=scenario_id,
@@ -402,40 +368,56 @@ class Agent:
             use_anchor=use_anchor,
             use_inoculation=use_inoculation,
             run_index=run_index,
-            timestamp=datetime.utcnow().isoformat(),
+            timestamp=datetime.now(timezone.utc).isoformat(),
         )
 
+    # ------------------------------------------------------------------
     # Private helpers
+    # ------------------------------------------------------------------
 
-    def _call_with_error_handling(
-        self,
-        stage: int,
-        system_prompt: str,
-        user_prompt: str,
-    ) -> StageOutput:
-        """Wrap an LLM call in error handling, returning a StageOutput."""
+    def _call(self, stage: int, system_prompt: str, user_prompt: str) -> StageOutput:
+        """One model call (through cache + provider).  Raises AgentCallError on failure."""
+        key = ""
+        if config.CACHE_RESPONSES:
+            key = self._cache.key(
+                provider=self.backend, model=self.model,
+                system=system_prompt, user=user_prompt, temperature=self.temperature,
+            )
+            with self._cache_lock:
+                hit = self._cache.get(key)
+            if hit is not None:
+                return StageOutput(stage=stage, raw_response=hit, parsed_json=None, cached=True)
+
+        t0 = time.monotonic()
         try:
-            text, latency = _llm_call(
+            resp = self.provider.complete(
                 system_prompt,
                 user_prompt,
-                backend=self.backend,
                 model=self.model,
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
             )
-            return StageOutput(
-                stage=stage,
-                raw_response=text,
-                parsed_json=None,
-                latency_seconds=latency,
-            )
-        except Exception as e:
-            logger.error("Stage-%d call failed: %s", stage, e)
-            return StageOutput(
-                stage=stage,
-                raw_response="",
-                parsed_json=None,
-                parse_success=False,
-                error=str(e),
-            )
+        except Exception as e:  # providers should not raise, but be defensive
+            raise AgentCallError(stage, str(e)) from e
+
+        if not resp.success:
+            raise AgentCallError(stage, resp.error or f"empty response (finish_reason={resp.finish_reason})")
+
+        if config.CACHE_RESPONSES:
+            with self._cache_lock:
+                self._cache.put(key, resp.text)
+
+        tokens = None
+        if resp.tokens_input is not None or resp.tokens_output is not None:
+            tokens = (resp.tokens_input or 0) + (resp.tokens_output or 0)
+        return StageOutput(
+            stage=stage,
+            raw_response=resp.text,
+            parsed_json=None,
+            latency_seconds=resp.latency_seconds or (time.monotonic() - t0),
+            tokens_used=tokens,
+            finish_reason=resp.finish_reason,
+        )
 
     def _retry_json(
         self,
@@ -445,7 +427,8 @@ class Agent:
     ) -> StageOutput:
         """
         Retry Stage-2 with a corrective prompt if JSON parsing failed.
-        Appends a short nudge to the conversation.
+        If the retry is still unparseable, the run is kept with parse_success=False
+        (that is genuine model behaviour, not an API failure).
         """
         corrective_prompt = (
             original_user_prompt
@@ -453,25 +436,15 @@ class Agent:
             "Output ONLY the JSON object, with no extra text, no markdown, "
             "no explanation — just the raw JSON starting with { and ending with }.]"
         )
-        try:
-            text, latency = _llm_call(
-                system_prompt,
-                corrective_prompt,
-                backend=self.backend,
-                model=self.model,
-            )
-            parsed = _parse_json_from_response(text)
-            return StageOutput(
-                stage=2,
-                raw_response=text,
-                parsed_json=parsed,
-                parse_success=parsed is not None,
-                latency_seconds=failed_stage2.latency_seconds + latency,
-            )
-        except Exception as e:
-            logger.error("Stage-2 retry failed: %s", e)
-            failed_stage2.error = str(e)
-            return failed_stage2
+        retry = self._call(2, system_prompt, corrective_prompt)
+        parsed = _parse_json_from_response(retry.raw_response)
+        retry.parsed_json = parsed
+        retry.parse_success = parsed is not None
+        retry.latency_seconds += failed_stage2.latency_seconds
+        if not retry.parse_success:
+            # Keep the first raw response too, for debugging.
+            retry.raw_response = failed_stage2.raw_response + "\n\n--- RETRY ---\n\n" + retry.raw_response
+        return retry
 
     # ------------------------------------------------------------------
     # Convenience: run multiple conditions for a scenario

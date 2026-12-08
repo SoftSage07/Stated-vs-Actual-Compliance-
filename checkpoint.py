@@ -1,8 +1,19 @@
+"""
+checkpoint.py — Resumable experiment state (one JSON file of completed cells).
+
+CLI:
+    python checkpoint.py results/my_run.checkpoint            # summary
+    python checkpoint.py results/my_run.checkpoint --list     # list completed cells
+    python checkpoint.py results/my_run.checkpoint --reset    # start over
+    python checkpoint.py results/my_run.checkpoint --migrate-v1 groq
+"""
+
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -28,9 +39,8 @@ class Checkpoint:
 
     Thread safety
     ─────────────
-    mark_done() is NOT thread-safe. Do NOT call it from multiple threads
-    concurrently. In parallel mode, the caller must hold a write lock around
-    the mark_done() call (experiment_runner.py does this via _write_lock).
+    All public methods are guarded by an internal lock, so mark_done() /
+    is_done() may be called concurrently from the runner's worker threads.
 
     Parameters
     ----------
@@ -40,6 +50,7 @@ class Checkpoint:
 
     def __init__(self, path: "str | Path") -> None:
         self.path = Path(path)
+        self._lock = threading.RLock()
         self._data = self._load()
         self._warned_v1 = False  # Emit the v1 deprecation warning at most once
 
@@ -80,7 +91,8 @@ class Checkpoint:
                 model,
             )
         key = self._make_key(scenario_id, variant, condition, provider, model, run_index)
-        return key in self._data["completed"]
+        with self._lock:
+            return key in self._data["completed"]
 
     def mark_done(
         self,
@@ -113,20 +125,23 @@ class Checkpoint:
                 model,
             )
         key = self._make_key(scenario_id, variant, condition, provider, model, run_index)
-        if key not in self._data["completed"]:
-            self._data["completed"].add(key)
-            self._data["total_completed"] = len(self._data["completed"])
-            self._data["updated_at"] = datetime.now(timezone.utc).isoformat()
-            self._save()
-            logger.debug("Checkpoint: marked done → %s", key)
+        with self._lock:
+            if key not in self._data["completed"]:
+                self._data["completed"].add(key)
+                self._data["total_completed"] = len(self._data["completed"])
+                self._data["updated_at"] = datetime.now(timezone.utc).isoformat()
+                self._save()
+                logger.debug("Checkpoint: marked done → %s", key)
 
     def total_completed(self) -> int:
         """Number of completed cells in this checkpoint."""
-        return len(self._data["completed"])
+        with self._lock:
+            return len(self._data["completed"])
 
     def completed_cells(self) -> list[str]:
         """Return all completed cell keys (sorted, for reproducibility)."""
-        return sorted(self._data["completed"])
+        with self._lock:
+            return sorted(self._data["completed"])
 
     def count_v1_keys(self) -> int:
         """Count legacy 5-field keys present in this checkpoint."""
@@ -179,10 +194,11 @@ class Checkpoint:
 
     def reset(self) -> None:
         """Clear all completed cells and reset the checkpoint file."""
-        self._data["completed"] = set()
-        self._data["total_completed"] = 0
-        self._data["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._save()
+        with self._lock:
+            self._data["completed"] = set()
+            self._data["total_completed"] = 0
+            self._data["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self._save()
         logger.info("Checkpoint reset: %s", self.path)
 
     def summary(self) -> dict:
